@@ -306,22 +306,20 @@ unsafe fn deferred<R>(group: *mut obs_sceneitem_t, body: impl FnOnce() -> R) -> 
 /// 控えておいた絶対位置に全員を置き直す。グループの原点が動いても、見た目の位置は変えない。
 /// 置いたあとにまだずれていれば、最大2回やり直す
 unsafe fn restore_all(keep: &[(&Found, Transform)]) {
+    let off = |f: &Found, want: &Transform| {
+        let now = read_transform(f);
+        (now.x - want.x).abs() > 0.01 || (now.y - want.y).abs() > 0.01
+            || (now.sx - want.sx).abs() > 1e-4 || (now.sy - want.sy).abs() > 1e-4
+    };
     for _ in 0..3 {
-        let mut dirty = false;
-        for (f, want) in keep {
-            let now = read_transform(f);
-            if (now.x - want.x).abs() > 0.01 || (now.y - want.y).abs() > 0.01
-                || (now.sx - want.sx).abs() > 1e-4 || (now.sy - want.sy).abs() > 1e-4
-            {
-                dirty = true;
-            }
-        }
-        if !dirty {
+        // ずれている人だけ書き直す（ずれていない人は触らず、誤差を積まない）
+        let dirty: Vec<&(&Found, Transform)> = keep.iter().filter(|(f, w)| off(f, w)).collect();
+        if dirty.is_empty() {
             return;
         }
         let group = keep.iter().map(|(f, _)| f.group).find(|g| !g.is_null()).unwrap_or(ptr::null_mut());
         deferred(group, || {
-            for (f, want) in keep {
+            for (f, want) in dirty {
                 write_transform(f.item, f.group, want);
             }
         });
@@ -679,7 +677,7 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
         pend.push(m.user_id.clone());
     }
     let t = cfg.transform.unwrap_or_else(|| {
-        // 初めての人は、まず左下に置く（絵の大きさが分かったら check_layout が画面内に収める）
+        // 初めての人は、まず左下に置く（絵の大きさが分かったら check_layout が入った順の場所に置く）
         let h = ffi::obs_source_get_height(scene_src) as f32;
         let s = if cfg.image_mode == ImageMode::Avatar { 0.6 } else { 1.0 };
         Transform { x: layout::LEFT_MARGIN, y: (h - layout::BOTTOM_MARGIN - 200.0 * s).max(0.0), sx: s, sy: s }
@@ -766,6 +764,24 @@ pub enum ArrangeMode {
     Column,
 }
 
+/// 画面（キャンバス）の外へ出ている人（完全に外・半分以上はみ出し）だけを画面内に呼ぶ（押した時だけ）。位置は保存する
+pub unsafe fn bring_inside_all() {
+    relayout(|found, cw, ch, moved| {
+        let mut n = 0;
+        for f in found {
+            let Some(r) = item_rect(f) else { continue };
+            let Some(pl) = layout::bring_inside(&r, cw, ch) else { continue };
+            let cur = read_transform(f);
+            let want = Transform { x: pl.x, y: pl.y, sx: cur.sx * pl.k, sy: cur.sy * pl.k };
+            write_transform(f.item, f.group, &want);
+            moved.push((f.item, want));
+            lock(&PENDING).retain(|u| *u != f.user_id);
+            n += 1;
+        }
+        log_info(&format!("画面の外にいた {n} 人を画面内に呼びました"));
+    });
+}
+
 /// 全員を入った順に並べ直す（画面スレッドで呼ぶ。押した時だけ）。位置は保存する
 pub unsafe fn arrange_all(mode: ArrangeMode) {
     let p = plugin();
@@ -807,7 +823,7 @@ static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static CHECKED: Mutex<Vec<(String, (u32, u32))>> = Mutex::new(Vec::new());
 
 /// 絵の大きさが決まった・変わった時に、画面スレッドで呼ぶ（source.rs から予約される）。
-/// 画面内に収まっていない参加者だけを、縮めて左下に置き直す。収まっている人には触らない。
+/// 保存のない新しい人だけを入った順の場所に置く。それ以外の人（保存済み・置き済み）には触らない。
 pub unsafe extern "C" fn check_layout(_param: *mut c_void) {
     guard("check_layout", || {
         let p = plugin();
@@ -895,38 +911,8 @@ unsafe fn place_pending(found: &[Found], cw: f32, ch: f32, moved: &mut Vec<(*mut
     }
 }
 
+/// 自動で動かすのは、保存のない新しい人の初回配置だけ。
+/// 保存済みの人・すでに置かれている人の位置や大きさは、ここでは一切変えない
 unsafe fn fix_layout_inner(found: &[Found], cw: f32, ch: f32, moved: &mut Vec<(*mut obs_sceneitem_t, Transform)>) {
     place_pending(found, cw, ch, moved);
-    for f in found {
-        let src = ffi::obs_sceneitem_get_source(f.item);
-        let size = (ffi::obs_source_get_width(src), ffi::obs_source_get_height(src));
-        if size.0 == 0 || size.1 == 0 {
-            continue;
-        }
-        {
-            let mut checked = lock(&CHECKED);
-            match checked.iter_mut().find(|(u, _)| *u == f.user_id) {
-                Some((_, s)) if *s == size => continue,
-                Some((_, s)) => *s = size,
-                None => checked.push((f.user_id.clone(), size)),
-            }
-        }
-        let Some(r) = item_rect(f) else { continue };
-        if layout::fits(&r, cw, ch) {
-            continue;
-        }
-        // すでに枠内にいる他の人の範囲
-        let others: Vec<Rect> = found
-            .iter()
-            .filter(|o| o.item != f.item)
-            .filter_map(|o| item_rect(o))
-            .filter(|o| layout::fits(o, cw, ch))
-            .collect();
-        let pl = layout::plan(cw, ch, r.w, r.h, &others);
-        let cur = read_transform(f);
-        let want = Transform { x: pl.x, y: pl.y, sx: cur.sx * pl.k, sy: cur.sy * pl.k };
-        write_transform(f.item, f.group, &want);
-        moved.push((f.item, want));
-        log_info(&format!("「{}」の絵を画面内に収めました", f.user_id));
-    }
 }

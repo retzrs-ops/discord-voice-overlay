@@ -52,6 +52,7 @@ void dvo_set_display(const char *effect, int intensity);
 void dvo_set_icon_size(const char *size);
 void dvo_arrange();
 void dvo_arrange_column();
+void dvo_bring_inside();
 void dvo_set_member_image(const char *user_id, const char *mode, const char *silent, const char *talk);
 }
 
@@ -126,6 +127,7 @@ private:
 	QComboBox *iconSize_ = nullptr;
 	QPushButton *arrange_ = nullptr;
 	QPushButton *arrangeColumn_ = nullptr;
+	QPushButton *bringInside_ = nullptr;
 	bool syncing_ = false;
 	bool displayLoaded_ = false;
 	bool configured_ = false;
@@ -307,8 +309,11 @@ private:
 		arrange_->setToolTip(QStringLiteral("全員を、入った順に左から右へ、下をそろえて並べ直します（押した時だけ動きます）"));
 		arrangeColumn_ = new QPushButton(QStringLiteral("縦に整列"));
 		arrangeColumn_->setToolTip(QStringLiteral("全員を、入った順に上から下へ、左をそろえて並べ直します（押した時だけ動きます）"));
+		bringInside_ = new QPushButton(QStringLiteral("画面内に呼ぶ"));
+		bringInside_->setToolTip(QStringLiteral("画面の外に出てしまった人だけを、大きさはそのままで画面の中へ呼び戻します（押した時だけ動きます）"));
 		arrangeRow->addWidget(arrange_);
 		arrangeRow->addWidget(arrangeColumn_);
+		arrangeRow->addWidget(bringInside_);
 		d->addLayout(arrangeRow);
 		b->addWidget(displayBox_);
 
@@ -397,6 +402,7 @@ private:
 		});
 		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
 		QObject::connect(arrangeColumn_, &QPushButton::clicked, this, []() { dvo_arrange_column(); });
+		QObject::connect(bringInside_, &QPushButton::clicked, this, []() { dvo_bring_inside(); });
 		QObject::connect(scene_, &QComboBox::activated, this, [this](int index) {
 			const QString name = scene_->itemData(index).toString();
 			if (name.isEmpty())

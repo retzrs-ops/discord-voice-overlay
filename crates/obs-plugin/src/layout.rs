@@ -49,6 +49,31 @@ pub fn fits(r: &Rect, cw: f32, ch: f32) -> bool {
     r.x >= 0.0 && r.y >= 0.0 && r.right() <= cw && r.bottom() <= ch
 }
 
+/// 画面（0,0 〜 cw,ch）に見えている部分の割合（0.0 〜 1.0）
+pub fn visible_ratio(r: &Rect, cw: f32, ch: f32) -> f32 {
+    let area = r.w * r.h;
+    if area <= 0.0 {
+        return 1.0;
+    }
+    let vw = (r.right().min(cw) - r.x.max(0.0)).max(0.0);
+    let vh = (r.bottom().min(ch) - r.y.max(0.0)).max(0.0);
+    vw * vh / area
+}
+
+/// 「画面内に呼ぶ」ボタン用。完全に外へ出ている、または半分以上はみ出している人を、
+/// 大きさはそのままで画面内に入る位置へ動かす（いちばん近い画面内へ）。
+/// 大きさが画面より大きい時だけ、収まる倍率に縮める。動かす必要がなければ None
+pub fn bring_inside(r: &Rect, cw: f32, ch: f32) -> Option<Placement> {
+    if r.w <= 0.0 || r.h <= 0.0 || visible_ratio(r, cw, ch) > 0.5 {
+        return None;
+    }
+    let k = (cw / r.w).min(ch / r.h).min(1.0);
+    let (sw, sh) = (r.w * k, r.h * k);
+    let x = r.x.clamp(0.0, (cw - sw).max(0.0));
+    let y = r.y.clamp(0.0, (ch - sh).max(0.0));
+    Some(Placement { x, y, k })
+}
+
 /// 直した結果
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -164,6 +189,24 @@ mod tests {
 
     const CW: f32 = 1920.0;
     const CH: f32 = 1080.0;
+
+    #[test]
+    fn bring_inside_moves_only_mostly_outside() {
+        // 画面内・少しはみ出す（半分未満）は動かさない
+        assert_eq!(bring_inside(&Rect { x: 10.0, y: 10.0, w: 100.0, h: 100.0 }, CW, CH), None);
+        assert_eq!(bring_inside(&Rect { x: 1500.0, y: 400.0, w: 687.0, h: 609.0 }, CW, CH), None);
+        // 完全に外：大きさそのまま、いちばん近い画面内へ
+        let p = bring_inside(&Rect { x: 2500.0, y: 400.0, w: 100.0, h: 100.0 }, CW, CH).unwrap();
+        assert_eq!((p.x, p.y, p.k), (1820.0, 400.0, 1.0));
+        let p = bring_inside(&Rect { x: 10.0, y: -200.0, w: 100.0, h: 100.0 }, CW, CH).unwrap();
+        assert_eq!((p.x, p.y, p.k), (10.0, 0.0, 1.0));
+        // 半分以上はみ出す
+        let p = bring_inside(&Rect { x: 1800.0, y: 100.0, w: 400.0, h: 200.0 }, CW, CH).unwrap();
+        assert_eq!((p.x, p.y, p.k), (1520.0, 100.0, 1.0));
+        // 画面より大きい絵だけ縮める
+        let p = bring_inside(&Rect { x: -5000.0, y: 0.0, w: 3840.0, h: 1080.0 }, CW, CH).unwrap();
+        assert_eq!((p.x, p.y, p.k), (0.0, 0.0, 0.5));
+    }
 
     #[test]
     fn fits_judges_inside() {

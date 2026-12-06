@@ -276,6 +276,12 @@ pub extern "C" fn dvo_arrange_column() {
     guard("dvo_arrange_column", || unsafe { manager::arrange_all(manager::ArrangeMode::Column) });
 }
 
+/// 画面の外に出た人だけを画面内に呼ぶ（押した時だけ動かす）
+#[no_mangle]
+pub extern "C" fn dvo_bring_inside() {
+    guard("dvo_bring_inside", || unsafe { manager::bring_inside_all() });
+}
+
 /// 参加者ひとりの絵の設定を変えて保存し、並んでいるソースにも反映する
 #[no_mangle]
 pub unsafe extern "C" fn dvo_set_member_image(user_id: *const c_char, mode: *const c_char, silent: *const c_char, talk: *const c_char) {
