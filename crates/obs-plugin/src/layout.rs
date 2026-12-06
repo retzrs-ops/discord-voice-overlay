@@ -10,6 +10,22 @@ pub const GAP: f32 = 10.0;
 /// 画面の上端からあける余白（px）。これより大きい絵だけ、収まる大きさまで縮める
 pub const TOP_MARGIN: f32 = 20.0;
 
+/// アイコン（Discordのアイコン）の大・中・小の一辺（px）。ここを変えれば大きさを調整できる
+pub const ICON_LARGE: f32 = 256.0;
+pub const ICON_MEDIUM: f32 = 160.0;
+pub const ICON_SMALL: f32 = 96.0;
+
+/// 大きさの選択から一辺（px）。「そのまま」は None
+pub fn icon_px(s: crate::config::IconSize) -> Option<f32> {
+    use crate::config::IconSize::*;
+    match s {
+        Large => Some(ICON_LARGE),
+        Medium => Some(ICON_MEDIUM),
+        Small => Some(ICON_SMALL),
+        Keep => None,
+    }
+}
+
 /// 画面に表示される範囲（左上の位置と幅・高さ）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -77,6 +93,47 @@ pub fn plan(cw: f32, ch: f32, w: f32, h: f32, others: &[Rect]) -> Placement {
     // どうしても入らない時は、左端に重ねてでも画面内に置く
     let (sw, sh) = (w * k, h * k);
     Placement { x: LEFT_MARGIN.min((cw - sw).max(0.0)), y: (ch - BOTTOM_MARGIN - sh).max(0.0), k }
+}
+
+/// 新しく入った人（表示の大きさ `w` × `h`）の置き場所。
+/// 画面内にいる人（`others`）のうち最も右にいる人の右端 + GAP を x にし、下端は画面の下から20px上にそろえる。
+/// 誰もいなければ左端（LEFT_MARGIN）。右に収まらなければ `plan`（縮める・空いた隙間を探す）に任せる。
+/// すでにいる人は動かさない（この関数は新しい人の位置だけを決める）。
+pub fn plan_next(cw: f32, ch: f32, w: f32, h: f32, others: &[Rect]) -> Placement {
+    let inside: Vec<Rect> = others.iter().copied().filter(|o| fits(o, cw, ch)).collect();
+    let x = inside.iter().map(|o| o.right() + GAP).fold(LEFT_MARGIN, f32::max);
+    let max_h = (ch - BOTTOM_MARGIN - TOP_MARGIN).max(1.0);
+    if h <= max_h && x + w <= cw {
+        return Placement { x, y: ch - BOTTOM_MARGIN - h, k: 1.0 };
+    }
+    plan(cw, ch, w, h, &inside)
+}
+
+/// 大きさを一辺 `side` の正方形に変える。左端と下端は保つ（足元がずれない）
+pub fn resize_keep_bottom_left(r: &Rect, side: f32) -> Rect {
+    Rect { x: r.x, y: r.bottom() - side, w: side, h: side }
+}
+
+/// 全員（入った順の表示の大きさ）を、左から右へ下端をそろえて1列に並べ直す。結果は入力と同じ順。
+/// 1列に収まらない（横幅・高さ）時は、全員を同じ倍率でまとめて縮める（`Placement::k` は全員同じ値）
+pub fn plan_row(cw: f32, ch: f32, sizes: &[(f32, f32)]) -> Vec<Placement> {
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let total_w: f32 = sizes.iter().map(|s| s.0).sum();
+    let max_h = sizes.iter().map(|s| s.1).fold(1.0_f32, f32::max);
+    let avail_w = (cw - LEFT_MARGIN * 2.0 - GAP * (sizes.len() - 1) as f32).max(1.0);
+    let avail_h = (ch - BOTTOM_MARGIN - TOP_MARGIN).max(1.0);
+    let k = (avail_w / total_w.max(1.0)).min(avail_h / max_h).min(1.0);
+    let mut x = LEFT_MARGIN;
+    sizes
+        .iter()
+        .map(|&(w, h)| {
+            let p = Placement { x, y: ch - BOTTOM_MARGIN - h * k, k };
+            x += w * k + GAP;
+            p
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -149,5 +206,82 @@ mod tests {
         let p = plan(CW, CH, 500.0, 400.0, &o);
         let r = Rect { x: p.x, y: p.y, w: 500.0 * p.k, h: 400.0 * p.k };
         assert!(fits(&r, CW, CH));
+    }
+
+    #[test]
+    fn next_goes_right_of_rightmost() {
+        let o = [
+            Rect { x: 20.0, y: 800.0, w: 300.0, h: 260.0 },
+            Rect { x: 700.0, y: 900.0, w: 100.0, h: 160.0 },
+            Rect { x: 340.0, y: 800.0, w: 200.0, h: 260.0 },
+        ];
+        let p = plan_next(CW, CH, 200.0, 300.0, &o);
+        assert_eq!(p.x, 700.0 + 100.0 + GAP);
+        assert_eq!(p.y, CH - BOTTOM_MARGIN - 300.0);
+        assert_eq!(p.k, 1.0);
+    }
+
+    #[test]
+    fn next_starts_at_left_when_alone() {
+        let p = plan_next(CW, CH, 200.0, 300.0, &[]);
+        assert_eq!((p.x, p.k), (LEFT_MARGIN, 1.0));
+    }
+
+    #[test]
+    fn next_does_not_move_others_and_stays_inside() {
+        // 右に収まらない時は縮めるか隙間に置き、画面内に入る
+        let o = [Rect { x: 20.0, y: 700.0, w: 1700.0, h: 360.0 }];
+        let p = plan_next(CW, CH, 500.0, 400.0, &o);
+        let r = Rect { x: p.x, y: p.y, w: 500.0 * p.k, h: 400.0 * p.k };
+        assert!(fits(&r, CW, CH));
+        assert!(p.k < 1.0);
+    }
+
+    #[test]
+    fn resize_keeps_bottom_left() {
+        let r = Rect { x: 100.0, y: 700.0, w: 154.0, h: 154.0 };
+        let n = resize_keep_bottom_left(&r, ICON_LARGE);
+        assert_eq!((n.x, n.y + n.h, n.w, n.h), (100.0, 854.0, 256.0, 256.0));
+    }
+
+    #[test]
+    fn icon_px_values() {
+        use crate::config::IconSize;
+        assert_eq!(icon_px(IconSize::Large), Some(256.0));
+        assert_eq!(icon_px(IconSize::Medium), Some(160.0));
+        assert_eq!(icon_px(IconSize::Small), Some(96.0));
+        assert_eq!(icon_px(IconSize::Keep), None);
+    }
+
+    #[test]
+    fn row_is_left_to_right_with_common_bottom() {
+        let v = plan_row(CW, CH, &[(200.0, 300.0), (100.0, 100.0), (160.0, 160.0)]);
+        assert_eq!(v[0].x, LEFT_MARGIN);
+        assert_eq!(v[1].x, LEFT_MARGIN + 200.0 + GAP);
+        assert_eq!(v[2].x, LEFT_MARGIN + 200.0 + GAP + 100.0 + GAP);
+        for (p, h) in v.iter().zip([300.0, 100.0, 160.0]) {
+            assert_eq!(p.k, 1.0);
+            assert_eq!(p.y + h, CH - BOTTOM_MARGIN);
+        }
+    }
+
+    #[test]
+    fn row_shrinks_when_too_wide_and_stays_inside() {
+        let sizes = vec![(256.0, 256.0); 9];
+        let v = plan_row(CW, CH, &sizes);
+        let mut prev_right = 0.0;
+        for (p, &(w, h)) in v.iter().zip(&sizes) {
+            let r = Rect { x: p.x, y: p.y, w: w * p.k, h: h * p.k };
+            assert!(fits(&r, CW, CH));
+            assert!(r.x >= prev_right);
+            prev_right = r.right();
+        }
+        assert!(v.last().unwrap().k < 1.0);
+    }
+
+    #[test]
+    fn next_ignores_others_outside_screen() {
+        let o = [Rect { x: 5000.0, y: 0.0, w: 100.0, h: 100.0 }];
+        assert_eq!(plan_next(CW, CH, 200.0, 300.0, &o).x, LEFT_MARGIN);
     }
 }

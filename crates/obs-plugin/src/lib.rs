@@ -8,6 +8,7 @@
 
 pub mod anim;
 pub mod config;
+pub mod coords;
 pub mod images;
 pub mod layout;
 pub mod outline;

@@ -180,6 +180,8 @@ extern "C" {
     pub fn obs_sceneitem_get_pos(item: *const obs_sceneitem_t, pos: *mut Vec2);
     pub fn obs_sceneitem_set_scale(item: *mut obs_sceneitem_t, scale: *const Vec2);
     pub fn obs_sceneitem_get_scale(item: *const obs_sceneitem_t, scale: *mut Vec2);
+    pub fn obs_sceneitem_defer_group_resize_begin(item: *mut obs_sceneitem_t);
+    pub fn obs_sceneitem_defer_group_resize_end(item: *mut obs_sceneitem_t);
 
     // 描画
     pub fn gs_texture_create(

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use discord_voice::{CredentialStore, Credentials};
 use serde_json::json;
 
-use crate::config::{DisplaySettings, Effect, ImageMode, MAX_INTENSITY, MIN_INTENSITY};
+use crate::config::{DisplaySettings, Effect, IconSize, ImageMode, MAX_INTENSITY, MIN_INTENSITY};
 use crate::ffi;
 use crate::images::{self, Rgba};
 use crate::manager;
@@ -128,6 +128,7 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
             "display": {
                 "effect": d.effect.as_str(),
                 "intensity": d.intensity,
+                "icon_size": d.icon_size.as_str(),
             },
         });
         keep(&SNAPSHOT, &v.to_string())
@@ -244,10 +245,29 @@ pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int
             c.display = DisplaySettings {
                 effect: Effect::parse(&cstr_to_string(effect)),
                 intensity: i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY),
+                ..c.display
             };
         }
         p.save_config();
     });
+}
+
+/// アイコンの大きさ（大・中・小・そのまま）を変えて保存し、Discordアイコンの人にすぐ反映する
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_icon_size(size: *const c_char) {
+    guard("dvo_set_icon_size", || {
+        let size = IconSize::parse(&cstr_to_string(size));
+        let p = plugin();
+        lock(&p.config).display.icon_size = size;
+        p.save_config();
+        manager::apply_icon_size();
+    });
+}
+
+/// 全員を入った順に左から右へ並べ直す（押した時だけ動かす）
+#[no_mangle]
+pub extern "C" fn dvo_arrange() {
+    guard("dvo_arrange", || unsafe { manager::arrange_all() });
 }
 
 /// 参加者ひとりの絵の設定を変えて保存し、並んでいるソースにも反映する

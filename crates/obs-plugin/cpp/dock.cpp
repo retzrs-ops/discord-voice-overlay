@@ -48,6 +48,8 @@ const char *dvo_clear_credentials();
 void dvo_set_scene(const char *name);
 void dvo_log_info(const char *msg);
 void dvo_set_display(const char *effect, int intensity);
+void dvo_set_icon_size(const char *size);
+void dvo_arrange();
 void dvo_set_member_image(const char *user_id, const char *mode, const char *silent, const char *talk);
 }
 
@@ -119,6 +121,8 @@ private:
 	QWidget *connBox_ = nullptr;
 	QComboBox *effect_ = nullptr;
 	QSlider *intensity_ = nullptr;
+	QComboBox *iconSize_ = nullptr;
+	QPushButton *arrange_ = nullptr;
 	bool syncing_ = false;
 	bool displayLoaded_ = false;
 	bool configured_ = false;
@@ -285,7 +289,19 @@ private:
 		intensity_->setPageStep(1);
 		intensity_->setToolTip(QStringLiteral("1が弱く、10が強い"));
 		addRow(QStringLiteral("強度（1:弱い〜10:強い）"), intensity_);
+		iconSize_ = new QComboBox();
+		iconSize_->addItem(QStringLiteral("大"), QStringLiteral("large"));
+		iconSize_->addItem(QStringLiteral("中"), QStringLiteral("medium"));
+		iconSize_->addItem(QStringLiteral("小"), QStringLiteral("small"));
+		iconSize_->addItem(QStringLiteral("そのまま"), QStringLiteral("keep"));
+		iconSize_->setCurrentIndex(3);
+		iconSize_->setToolTip(QStringLiteral("Discordのアイコンの人だけ、大きさがそろいます。画像ファイルの人は変わりません"));
+		addRow(QStringLiteral("アイコンの大きさ"), iconSize_);
 		d->addLayout(form);
+		d->addWidget(note(QStringLiteral("アイコンの大きさは、Discordのアイコンを使っている人だけに効きます。")));
+		arrange_ = new QPushButton(QStringLiteral("整列する"));
+		arrange_->setToolTip(QStringLiteral("全員を、入った順に左から右へ、下をそろえて並べ直します（押した時だけ動きます）"));
+		d->addWidget(arrange_);
 		b->addWidget(displayBox_);
 
 		// 参加者を並べるシーン
@@ -366,6 +382,12 @@ private:
 		QObject::connect(talkClear_, &QPushButton::clicked, this, [this]() { selTalk_.clear(); onPictureChanged(); });
 		QObject::connect(effect_, &QComboBox::currentIndexChanged, this, [this](int) { onDisplayChanged(); });
 		QObject::connect(intensity_, &QSlider::valueChanged, this, [this](int) { onDisplayChanged(); });
+		QObject::connect(iconSize_, &QComboBox::currentIndexChanged, this, [this](int) {
+			if (syncing_)
+				return;
+			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData());
+		});
+		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
 		QObject::connect(scene_, &QComboBox::activated, this, [this](int index) {
 			const QString name = scene_->itemData(index).toString();
 			if (name.isEmpty())
@@ -467,6 +489,7 @@ private:
 		syncing_ = true;
 		effect_->setCurrentIndex(qMax(0, effect_->findData(d["effect"].toString())));
 		intensity_->setValue(d["intensity"].toInt(5));
+		iconSize_->setCurrentIndex(qMax(0, iconSize_->findData(d["icon_size"].toString())));
 		syncing_ = false;
 	}
 

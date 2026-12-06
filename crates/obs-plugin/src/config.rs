@@ -72,6 +72,37 @@ impl Effect {
     }
 }
 
+/// Discordアイコンの大きさ（全員共通）。画像ファイルの人には効かない
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IconSize {
+    Large,
+    Medium,
+    Small,
+    /// そのまま（大きさを変えない）
+    #[default]
+    Keep,
+}
+
+impl IconSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IconSize::Large => "large",
+            IconSize::Medium => "medium",
+            IconSize::Small => "small",
+            IconSize::Keep => "keep",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "large" => IconSize::Large,
+            "medium" => IconSize::Medium,
+            "small" => IconSize::Small,
+            _ => IconSize::Keep,
+        }
+    }
+}
+
 pub const MIN_INTENSITY: i64 = 1;
 pub const MAX_INTENSITY: i64 = 10;
 pub const DEFAULT_INTENSITY: i64 = 5;
@@ -94,6 +125,19 @@ pub struct Transform {
     pub sy: f32,
 }
 
+/// 画面に表示される大きさ（絵の大きさ × 拡大率）。入った順に並べる時の目安に使う
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    pub w: f32,
+    pub h: f32,
+}
+
+/// 読めない古い形式・壊れた値は無視する（None にする）
+fn lenient_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Size>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Option<Size>>(v).ok().flatten().filter(|s| s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0))
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct MemberConfig {
     /// 最後に見た表示名（設定ファイルを読む人のための目印）
@@ -108,6 +152,9 @@ pub struct MemberConfig {
     pub img_talk: String,
     #[serde(default)]
     pub transform: Option<Transform>,
+    /// 表示の幅・高さ（まだ分からない・古い形式なら None）
+    #[serde(default, deserialize_with = "lenient_size", skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
 }
 
 impl Default for MemberConfig {
@@ -118,6 +165,7 @@ impl Default for MemberConfig {
             img_silent: String::new(),
             img_talk: String::new(),
             transform: None,
+            size: None,
         }
     }
 }
@@ -131,11 +179,19 @@ pub struct DisplaySettings {
     /// エフェクトの強さ（1〜10。既定5）
     #[serde(default = "default_intensity")]
     pub intensity: i64,
+    /// Discordアイコンの大きさ（大・中・小・そのまま）。知らない値は「そのまま」
+    #[serde(default, deserialize_with = "lenient_icon_size")]
+    pub icon_size: IconSize,
+}
+
+fn lenient_icon_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IconSize, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 impl Default for DisplaySettings {
     fn default() -> Self {
-        Self { effect: Effect::default(), intensity: DEFAULT_INTENSITY }
+        Self { effect: Effect::default(), intensity: DEFAULT_INTENSITY, icon_size: IconSize::default() }
     }
 }
 
@@ -193,16 +249,32 @@ mod tests {
         let mut c = AppConfig { target_scene: Some("配信".into()), display: DisplaySettings { effect: Effect::Shake, ..Default::default() }, ..Default::default() };
         c.members.insert(
             "1".into(),
-            MemberConfig { image_mode: ImageMode::Files, img_silent: r"C:\絵\黙り.png".into(), transform: Some(Transform { x: 1.0, y: 2.0, sx: 0.5, sy: 0.5 }), ..Default::default() },
+            MemberConfig { image_mode: ImageMode::Files, img_silent: r"C:\絵\黙り.png".into(), transform: Some(Transform { x: 1.0, y: 2.0, sx: 0.5, sy: 0.5 }), size: Some(Size { w: 120.0, h: 90.0 }), ..Default::default() },
         );
         c.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path), c);
+
+        // 読めない形式の size は無視される
+        std::fs::write(&path, r#"{"members":{"2":{"size":"bad","transform":{"x":1.0,"y":2.0,"sx":1.0,"sy":1.0}}}}"#).unwrap();
+        let c3 = AppConfig::load(&path);
+        assert_eq!(c3.members["2"].size, None);
+        assert!(c3.members["2"].transform.is_some());
 
         // 古い・欠けた項目は既定値で埋まる
         std::fs::write(&path, r#"{"members":{"2":{"display_name":"x"}}}"#).unwrap();
         let c2 = AppConfig::load(&path);
         assert_eq!(c2.display, DisplaySettings::default());
         assert_eq!(c2.display.effect, Effect::Bounce);
+        assert_eq!(c2.display.icon_size, IconSize::Keep);
+
+        // アイコンの大きさは保存して読み直せる。知らない値は「そのまま」
+        let mut c4 = AppConfig::default();
+        c4.display.icon_size = IconSize::Medium;
+        c4.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path).display.icon_size, IconSize::Medium);
+        std::fs::write(&path, r#"{"display":{"icon_size":"huge"}}"#).unwrap();
+        assert_eq!(AppConfig::load(&path).display.icon_size, IconSize::Keep);
+        assert_eq!(IconSize::parse(IconSize::Small.as_str()), IconSize::Small);
 
         // 壊れていたら空にして、元は残す
         std::fs::write(&path, "{壊れ").unwrap();
