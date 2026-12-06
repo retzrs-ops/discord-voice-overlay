@@ -695,7 +695,7 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
 fn avatar_px(p: &Plugin, user_id: &str) -> Option<f32> {
     let c = lock(&p.config);
     let avatar = c.members.get(user_id).map_or(true, |m| m.image_mode == ImageMode::Avatar);
-    if avatar { layout::icon_px(c.display.icon_size) } else { None }
+    if avatar { layout::icon_px(c.effective_display(user_id).icon_size) } else { None }
 }
 
 /// 対象シーンの参加者ソースを集めて `body` に渡す。`body` が書いた位置は（moved に入れれば）そのまま残し、
@@ -735,14 +735,24 @@ unsafe fn relayout(body: impl FnOnce(&[Found], f32, f32, &mut Vec<(*mut obs_scen
 }
 
 /// アイコンの大きさ（大・中・小）を、Discordアイコンの人に反映する（画面スレッドで呼ぶ）。
-/// 左端と下端は保つ。重なっても整列を押すまでは放置する。「そのまま」なら何もしない
-pub unsafe fn apply_icon_size() {
-    let size: IconSize = lock(&plugin().config).display.icon_size;
-    if size == IconSize::Keep {
+/// 左端と下端は保つ。重なっても整列を押すまでは放置する。「そのまま」なら何もしない。
+/// `only` があればその人だけ（個別モード）、無ければ全員（各自の有効な設定の大きさで）
+pub unsafe fn apply_icon_size(only: Option<&str>) {
+    let size: IconSize = {
+        let c = lock(&plugin().config);
+        c.effective_display(only.unwrap_or("")).icon_size
+    };
+    if size == IconSize::Keep && only.is_some() {
+        return;
+    }
+    if size == IconSize::Keep && lock(&plugin().config).display_mode == crate::config::DisplayMode::Shared {
         return;
     }
     relayout(|found, _cw, _ch, moved| {
         for f in found {
+            if only.is_some_and(|u| u != f.user_id) {
+                continue;
+            }
             let Some(px) = avatar_px(plugin(), &f.user_id) else { continue };
             let src = ffi::obs_sceneitem_get_source(f.item);
             let (iw, ih) = (ffi::obs_source_get_width(src) as f32, ffi::obs_source_get_height(src) as f32);

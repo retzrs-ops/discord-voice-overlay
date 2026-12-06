@@ -35,6 +35,7 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScrollArea>
 #include <QStringList>
 #include <QTimer>
@@ -51,9 +52,11 @@ const char *dvo_save_credentials(const char *id, const char *secret);
 const char *dvo_clear_credentials();
 void dvo_set_scene(const char *name);
 void dvo_log_info(const char *msg);
-void dvo_set_display(const char *effect, int intensity);
-void dvo_set_icon_size(const char *size);
-void dvo_set_name(const char *mode, int size, const char *align, int gap, int dx, int dy, const char *color, const char *outlineColor, int outline);
+void dvo_set_display(const char *effect, int intensity, const char *user_id);
+void dvo_set_display_mode(const char *mode);
+void dvo_reset_member_display(const char *user_id);
+void dvo_set_icon_size(const char *size, const char *user_id);
+void dvo_set_name(const char *mode, int size, const char *align, int gap, int dx, int dy, const char *color, const char *outlineColor, int outline, const char *user_id);
 void dvo_arrange();
 void dvo_arrange_column();
 void dvo_bring_inside();
@@ -123,6 +126,14 @@ private:
 	QWidget *body_ = nullptr;
 	QLabel *locked_ = nullptr;
 	QWidget *displayBox_ = nullptr;
+	QWidget *formBox_ = nullptr;
+	QRadioButton *modeShared_ = nullptr;
+	QRadioButton *modeIndividual_ = nullptr;
+	QLabel *dHead_ = nullptr;
+	QLabel *dNote_ = nullptr;
+	QPushButton *resetBtn_ = nullptr;
+	bool individual_ = false;
+	QString shownDisplayKey_;
 	QWidget *sceneBox_ = nullptr;
 	QPushButton *connBtn_ = nullptr;
 	QWidget *connBox_ = nullptr;
@@ -293,7 +304,22 @@ private:
 		d->setSpacing(6);
 		auto *dTitle = new QLabel(QStringLiteral("<b>表示の設定</b>"));
 		d->addWidget(dTitle);
-		d->addWidget(note(QStringLiteral("ここで決めると、全員に同じ設定が使われます。")));
+		auto *modeRow = new QHBoxLayout();
+		modeShared_ = new QRadioButton(QStringLiteral("みんな一括"));
+		modeShared_->setToolTip(QStringLiteral("文字やアイコンの設定を、全員に同じように使います"));
+		modeIndividual_ = new QRadioButton(QStringLiteral("ひとりずつ個別"));
+		modeIndividual_->setToolTip(QStringLiteral("参加者の絵を押して選んだ人だけの設定を決めます（決めていない人は、みんな一括の設定になります）"));
+		modeShared_->setChecked(true);
+		modeRow->addWidget(modeShared_);
+		modeRow->addWidget(modeIndividual_);
+		modeRow->addStretch(1);
+		d->addLayout(modeRow);
+		dHead_ = new QLabel();
+		dHead_->setWordWrap(true);
+		dHead_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		d->addWidget(dHead_);
+		dNote_ = note(QStringLiteral("ここで決めると、全員に同じ設定が使われます。"));
+		d->addWidget(dNote_);
 		auto *form = new QGridLayout();
 		form->setContentsMargins(0, 0, 0, 0);
 		form->setColumnStretch(1, 1);
@@ -393,7 +419,13 @@ private:
 		nameDy_->setToolTip(QStringLiteral("絵の左上から下へのずれです。マイナスで上へ動きます"));
 		nameDyVal_ = new QLabel();
 		addSliderRow(QStringLiteral("自由：縦のずれ"), nameDy_, nameDyVal_, QStringLiteral("px"));
-		d->addLayout(form);
+		formBox_ = new QWidget();
+		formBox_->setLayout(form);
+		d->addWidget(formBox_);
+		resetBtn_ = new QPushButton(QStringLiteral("共通設定に戻す"));
+		resetBtn_->setToolTip(QStringLiteral("この人だけの設定を消して、みんな一括の設定を使うようにします"));
+		resetBtn_->setVisible(false);
+		d->addWidget(resetBtn_);
 		d->addWidget(note(QStringLiteral("アイコンの大きさは、Discordのアイコンを使っている人だけに効きます。")));
 		auto *arrangeRow = new QHBoxLayout();
 		arrange_ = new QPushButton(QStringLiteral("横に整列"));
@@ -484,12 +516,20 @@ private:
 		QObject::connect(talkPick_, &QPushButton::clicked, this, [this]() { pickFile(selTalk_, QStringLiteral("喋っている時の絵を選んでください")); });
 		QObject::connect(silentClear_, &QPushButton::clicked, this, [this]() { selSilent_.clear(); onPictureChanged(); });
 		QObject::connect(talkClear_, &QPushButton::clicked, this, [this]() { selTalk_.clear(); onPictureChanged(); });
+		QObject::connect(modeShared_, &QRadioButton::toggled, this, [this](bool) { onModeChanged(); });
+		QObject::connect(resetBtn_, &QPushButton::clicked, this, [this]() {
+			if (selectedId_.isEmpty())
+				return;
+			dvo_reset_member_display(selectedId_.toUtf8().constData());
+			shownDisplayKey_.clear();
+			syncPicture();
+		});
 		QObject::connect(effect_, &QComboBox::currentIndexChanged, this, [this](int) { onDisplayChanged(); });
 		QObject::connect(intensity_, &QSlider::valueChanged, this, [this](int) { onDisplayChanged(); });
 		QObject::connect(iconSize_, &QComboBox::currentIndexChanged, this, [this](int) {
 			if (syncing_)
 				return;
-			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData());
+			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData(), targetId().constData());
 		});
 		for (QComboBox *c : {nameMode_, nameAlign_})
 			QObject::connect(c, &QComboBox::currentIndexChanged, this, [this](int) { onNameChanged(); });
@@ -589,13 +629,68 @@ private:
 		fitToContent();
 	}
 
-	// 変えたらすぐ全員に反映して保存する
+	// 表示の設定の編集先。共通設定なら空、ひとりずつ個別なら選んだ人のID
+	QByteArray targetId() const
+	{
+		return individual_ ? selectedId_.toUtf8() : QByteArray();
+	}
+
+	// モードの切り替え（保存して、欄を作り直す）
+	void onModeChanged()
+	{
+		if (syncing_)
+			return;
+		individual_ = modeIndividual_->isChecked();
+		dvo_set_display_mode(individual_ ? "individual" : "shared");
+		shownDisplayKey_.clear();
+		syncPicture();
+	}
+
+	// モードと選んだ人に合わせて、表示の設定の欄の見出し・灰色・値を整える
+	void syncDisplayEditor()
+	{
+		const QString key = (individual_ ? QStringLiteral("i|") : QStringLiteral("s|")) + selectedId_;
+		if (key == shownDisplayKey_)
+			return;
+		shownDisplayKey_ = key;
+		const QJsonObject o = QJsonDocument::fromJson(QByteArray(dvo_snapshot_json())).object();
+		QJsonObject d = o["display"].toObject();
+		if (!individual_) {
+			dHead_->setVisible(false);
+			dNote_->setText(QStringLiteral("ここで決めると、全員に同じ設定が使われます。"));
+			formBox_->setEnabled(true);
+			resetBtn_->setVisible(false);
+		} else if (selectedId_.isEmpty()) {
+			dHead_->setText(QStringLiteral("<b>参加者を選んでください</b>"));
+			dHead_->setVisible(true);
+			dNote_->setText(QStringLiteral("上の参加者の絵を押すと、その人だけの設定を変えられます。"));
+			formBox_->setEnabled(false);
+			resetBtn_->setVisible(false);
+		} else {
+			for (const QJsonValue &v : o["members"].toArray()) {
+				const QJsonObject m = v.toObject();
+				if (m["id"].toString() == selectedId_) {
+					d = m["display"].toObject();
+					dHead_->setText(QStringLiteral("<b>%1さんの設定</b>").arg(m["name"].toString().toHtmlEscaped()));
+					break;
+				}
+			}
+			dHead_->setVisible(true);
+			dNote_->setText(QStringLiteral("この人だけの設定です。変えていない人は、みんな一括の設定で表示されます。"));
+			formBox_->setEnabled(true);
+			resetBtn_->setVisible(true);
+		}
+		loadDisplay(d);
+		fitToContent();
+	}
+
+	// 変えたらすぐ反映して保存する
 	void onDisplayChanged()
 	{
 		if (syncing_)
 			return;
 		const QByteArray e = effect_->currentData().toString().toUtf8();
-		dvo_set_display(e.constData(), intensity_->value());
+		dvo_set_display(e.constData(), intensity_->value(), targetId().constData());
 	}
 
 	// 色見本ボタンの見た目
@@ -639,7 +734,7 @@ private:
 			return;
 		dvo_set_name(mode.toUtf8().constData(), nameSize_->value(),
 			     nameAlign_->currentData().toString().toUtf8().constData(), gapVal_, dxVal_, dyVal_,
-			     nameColorVal_.toUtf8().constData(), nameOutlineColorVal_.toUtf8().constData(), nameOutline_->value());
+			     nameColorVal_.toUtf8().constData(), nameOutlineColorVal_.toUtf8().constData(), nameOutline_->value(), targetId().constData());
 	}
 
 	// 保存してある設定を画面に写す（最初の1回だけ。あとは画面が正）
@@ -745,6 +840,7 @@ private:
 			selectedId_.clear();
 			shownPictureId_.clear();
 		}
+		syncDisplayEditor();
 		const bool wasShown = !pictureBox_->isHidden();
 		pictureBox_->setVisible(found && bodyOpen_);
 		updateMembers(lastMembers_);
@@ -935,8 +1031,14 @@ private:
 		displayBox_->setVisible(configured);
 		sceneBox_->setVisible(configured);
 		if (!displayLoaded_) {
+			// 最初の1回だけ、保存してあるモードを写す（欄の中身は syncPicture が整える）
 			displayLoaded_ = true;
-			loadDisplay(o["display"].toObject());
+			individual_ = o["display_mode"].toString() == QStringLiteral("individual");
+			syncing_ = true;
+			modeIndividual_->setChecked(individual_);
+			modeShared_->setChecked(!individual_);
+			syncing_ = false;
+			shownDisplayKey_.clear();
 		}
 		const QString savedText = configured ? QStringLiteral("保存してあります。入れ直して「保存してつなぐ」を押すと、上書きします。")
 						     : QStringLiteral("まだ保存されていません。");

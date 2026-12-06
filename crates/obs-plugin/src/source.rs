@@ -187,7 +187,7 @@ type Loaded = [Option<(Rgba, DistField)>; 2];
 struct State {
     user_id: String,
     anim: Animator,
-    /// 表示の設定（全員共通。video_tick のたびに設定から読み直す）
+    /// この人に使う表示の設定（モード・個別の上書きを見て video_tick のたびに読み直す）
     display: DisplaySettings,
     spec: Option<Spec>,
     /// 0: 黙っている時 1: 喋っている時
@@ -396,7 +396,8 @@ unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
         let mut st = lock(&ms.state);
         st.name = live_name.unwrap_or_else(|| st.fallback_name.clone());
         let talking = lock(&plugin().talking).get(&st.user_id).copied().unwrap_or(false);
-        let display = lock(&plugin().config).display.clone();
+        // モードと上書きを見て、この人に使う設定を引く（config のロックは設定の複製だけの短い間）
+        let display = lock(&plugin().config).effective_display(&st.user_id).clone();
         st.display = display;
         st.anim.set_talking(talking);
         st.anim.tick(seconds);

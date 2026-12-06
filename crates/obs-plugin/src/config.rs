@@ -302,6 +302,38 @@ pub struct MemberConfig {
     /// 表示の幅・高さ（まだ分からない・古い形式なら None）
     #[serde(default, deserialize_with = "lenient_size", skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    /// この人だけの表示の設定（個別モードで編集した時に初めてできる。無ければ共通設定を使う）
+    #[serde(default, deserialize_with = "lenient_override", skip_serializing_if = "Option::is_none")]
+    pub display_override: Option<DisplaySettings>,
+}
+
+/// 読めない値は無視する（None にする）
+fn lenient_override<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DisplaySettings>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<Option<DisplaySettings>>(v).ok().flatten())
+}
+
+/// 表示の設定の使い方：みんな共通か、ひとりずつ個別か
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    /// みんな一括（共通設定を全員に使う）
+    #[default]
+    Shared,
+    /// ひとりずつ個別（上書きのある人はその値、無い人は共通設定）
+    Individual,
+}
+
+impl DisplayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DisplayMode::Shared => "shared",
+            DisplayMode::Individual => "individual",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        if s == "individual" { DisplayMode::Individual } else { DisplayMode::Shared }
+    }
 }
 
 impl Default for MemberConfig {
@@ -313,6 +345,7 @@ impl Default for MemberConfig {
             img_talk: String::new(),
             transform: None,
             size: None,
+            display_override: None,
         }
     }
 }
@@ -388,11 +421,47 @@ pub struct AppConfig {
     /// 表示の設定（全員共通）
     #[serde(default)]
     pub display: DisplaySettings,
+    /// 表示の設定の使い方（みんな一括／ひとりずつ個別）。知らない値は一括
+    #[serde(default, deserialize_with = "lenient_enum")]
+    pub display_mode: DisplayMode,
     #[serde(default)]
     pub members: BTreeMap<String, MemberConfig>,
 }
 
 impl AppConfig {
+    /// その人に実際に使う表示の設定。一括モードなら共通設定、個別モードなら上書きがあればそれ、無ければ共通設定
+    pub fn effective_display(&self, user_id: &str) -> &DisplaySettings {
+        if self.display_mode == DisplayMode::Individual {
+            if let Some(d) = self.members.get(user_id).and_then(|m| m.display_override.as_ref()) {
+                return d;
+            }
+        }
+        &self.display
+    }
+
+    /// 編集の対象の設定を書き換える。`user_id` が None なら共通設定。Some なら（個別モードの時だけ）その人の上書き
+    /// （無ければ共通設定の値から作る）。書き換えられたら true
+    pub fn edit_display(&mut self, user_id: Option<&str>, f: impl FnOnce(&mut DisplaySettings)) -> bool {
+        match user_id {
+            None => {
+                f(&mut self.display);
+                true
+            }
+            Some(id) if self.display_mode == DisplayMode::Individual && !id.is_empty() => {
+                let base = self.display.clone();
+                let m = self.members.entry(id.to_string()).or_default();
+                f(m.display_override.get_or_insert(base));
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// その人の上書きを消す（共通設定に戻す）。消せたら true
+    pub fn reset_display_override(&mut self, user_id: &str) -> bool {
+        self.members.get_mut(user_id).and_then(|m| m.display_override.take()).is_some()
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         let appdata = std::env::var_os("APPDATA")?;
         Some(PathBuf::from(appdata).join(discord_voice::store::APP_DIR_NAME).join("members.json"))
@@ -508,6 +577,49 @@ mod tests {
         std::fs::write(&path, "{壊れ").unwrap();
         assert_eq!(AppConfig::load(&path), AppConfig::default());
         assert!(path.with_extension("json.broken").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn effective_display_and_override_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("dvo-config-test-ovr-{}", std::process::id()));
+        let path = dir.join("members.json");
+        // 古いファイル：モードは一括、上書きなし
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"display":{"effect":"shake"},"members":{"1":{"display_name":"a"}}}"#).unwrap();
+        let mut c = AppConfig::load(&path);
+        assert_eq!(c.display_mode, DisplayMode::Shared);
+        assert!(c.members["1"].display_override.is_none());
+        assert_eq!(c.effective_display("1").effect, Effect::Shake);
+
+        // 個別モードでの編集：初めての編集で上書きができ、共通設定の値から始まる
+        assert!(!c.edit_display(Some("1"), |d| d.effect = Effect::Pop), "一括モードでは個別に書けない");
+        c.display_mode = DisplayMode::Individual;
+        c.display.name_size = 20;
+        assert!(c.edit_display(Some("1"), |d| d.effect = Effect::Pop));
+        let o = c.members["1"].display_override.clone().unwrap();
+        assert_eq!((o.effect, o.name_size), (Effect::Pop, 20));
+        assert_eq!(c.display.effect, Effect::Shake, "共通設定は変わらない");
+        // 個別モード：上書きのある人はそれ、無い人・知らない人は共通設定
+        assert_eq!(c.effective_display("1").effect, Effect::Pop);
+        assert_eq!(c.effective_display("2").effect, Effect::Shake);
+        // 一括モードに戻すと上書きは使わないが、残る
+        c.display_mode = DisplayMode::Shared;
+        assert_eq!(c.effective_display("1").effect, Effect::Shake);
+        assert!(c.members["1"].display_override.is_some());
+        // 保存して読み直せる
+        c.display_mode = DisplayMode::Individual;
+        c.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path), c);
+        // 共通設定に戻す
+        assert!(c.reset_display_override("1"));
+        assert!(!c.reset_display_override("1"));
+        assert_eq!(c.effective_display("1").effect, Effect::Shake);
+        // 壊れた値は無視、知らないモードは一括
+        std::fs::write(&path, r#"{"display_mode":"zzz","members":{"1":{"display_override":5}}}"#).unwrap();
+        let c2 = AppConfig::load(&path);
+        assert_eq!(c2.display_mode, DisplayMode::Shared);
+        assert!(c2.members["1"].display_override.is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

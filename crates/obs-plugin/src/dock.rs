@@ -107,6 +107,29 @@ fn scene_names() -> Vec<String> {
 
 // ---- C++ から呼ばれる関数 ----
 
+fn display_json(d: &crate::config::DisplaySettings) -> serde_json::Value {
+    json!({
+        "effect": d.effect.as_str(),
+        "intensity": d.intensity,
+        "icon_size": d.icon_size.as_str(),
+        "name_mode": d.name_mode.as_str(),
+        "name_size": d.name_size,
+        "name_align": d.name_align.as_str(),
+        "name_color": d.name_color,
+        "name_outline_color": d.name_outline_color,
+        "name_outline": d.name_outline,
+        "name_gap": d.name_gap,
+        "name_dx": d.name_dx,
+        "name_dy": d.name_dy,
+    })
+}
+
+/// C++ から来た「編集する人」。空なら共通設定
+unsafe fn target_user(user_id: *const c_char) -> Option<String> {
+    let id = cstr_to_string(user_id);
+    if id.is_empty() { None } else { Some(id) }
+}
+
 /// ドックに見せる、いまの全部の様子（JSON）
 #[no_mangle]
 pub extern "C" fn dvo_snapshot_json() -> *const c_char {
@@ -126,7 +149,11 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
             .iter()
             .map(|m| {
                 let mc = cfg.members.get(&m.user_id).cloned().unwrap_or_default();
+                // 個別モードで編集する時の初期値（上書きがあればそれ、無ければ共通設定）
+                let md = mc.display_override.as_ref().unwrap_or(&cfg.display);
                 json!({
+                    "has_override": mc.display_override.is_some(),
+                    "display": display_json(md),
                     "image_mode": mc.image_mode.as_str(),
                     "img_silent": mc.img_silent,
                     "img_talk": mc.img_talk,
@@ -138,9 +165,9 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
             })
             .collect()
         };
-        let (scene, d) = {
+        let (scene, d, mode) = {
             let c = lock(&p.config);
-            (c.target_scene.clone().unwrap_or_default(), c.display.clone())
+            (c.target_scene.clone().unwrap_or_default(), c.display.clone(), c.display_mode)
         };
         let v = json!({
             "status": status,
@@ -148,20 +175,8 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
             "scene": scene,
             "scenes": scene_names(),
             "members": members,
-            "display": {
-                "effect": d.effect.as_str(),
-                "intensity": d.intensity,
-                "icon_size": d.icon_size.as_str(),
-                "name_mode": d.name_mode.as_str(),
-                "name_size": d.name_size,
-                "name_align": d.name_align.as_str(),
-                "name_color": d.name_color,
-                "name_outline_color": d.name_outline_color,
-                "name_outline": d.name_outline,
-                "name_gap": d.name_gap,
-                "name_dx": d.name_dx,
-                "name_dy": d.name_dy,
-            },
+            "display_mode": mode.as_str(),
+            "display": display_json(&d),
         });
         keep(&SNAPSHOT, &v.to_string())
     })
@@ -267,50 +282,84 @@ pub unsafe extern "C" fn dvo_set_scene(name: *const c_char) {
     });
 }
 
-/// 表示の設定（全員共通）を変えて保存する。すでに並んでいるソースにも、次の描画から効く
+/// 表示の設定の使い方（shared＝みんな一括 / individual＝ひとりずつ個別）を変えて保存する。個別の上書きは消さない
 #[no_mangle]
-pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int) {
+pub unsafe extern "C" fn dvo_set_display_mode(mode: *const c_char) {
+    guard("dvo_set_display_mode", || {
+        let p = plugin();
+        lock(&p.config).display_mode = crate::config::DisplayMode::parse(&cstr_to_string(mode));
+        p.save_config();
+    });
+}
+
+/// 選んだ人の個別の設定を消して、共通設定に戻す
+#[no_mangle]
+pub unsafe extern "C" fn dvo_reset_member_display(user_id: *const c_char) {
+    guard("dvo_reset_member_display", || {
+        let Some(id) = target_user(user_id) else { return };
+        let p = plugin();
+        let changed = lock(&p.config).reset_display_override(&id);
+        if changed {
+            p.save_config();
+        }
+    });
+}
+
+/// 表示の設定を変えて保存する。`user_id` が空なら共通設定、あれば（個別モードの時）その人だけ。
+/// すでに並んでいるソースにも、次の描画から効く
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int, user_id: *const c_char) {
     guard("dvo_set_display", || {
         let p = plugin();
-        {
-            let mut c = lock(&p.config);
-            c.display.effect = Effect::parse(&cstr_to_string(effect));
-            c.display.intensity = i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY);
+        let (effect, intensity) = (Effect::parse(&cstr_to_string(effect)), i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY));
+        let ok = lock(&p.config).edit_display(target_user(user_id).as_deref(), |d| {
+            d.effect = effect;
+            d.intensity = intensity;
+        });
+        if ok {
+            p.save_config();
         }
-        p.save_config();
     });
 }
 
 /// 名前の表示の設定（全員共通）を変えて保存する。すでに並んでいるソースにも、次の描画から効く
 #[no_mangle]
-pub unsafe extern "C" fn dvo_set_name(mode: *const c_char, size: c_int, align: *const c_char, gap: c_int, dx: c_int, dy: c_int, color: *const c_char, outline_color: *const c_char, outline: c_int) {
+pub unsafe extern "C" fn dvo_set_name(mode: *const c_char, size: c_int, align: *const c_char, gap: c_int, dx: c_int, dy: c_int, color: *const c_char, outline_color: *const c_char, outline: c_int, user_id: *const c_char) {
     guard("dvo_set_name", || {
         let p = plugin();
-        {
-            let mut c = lock(&p.config);
-            c.display.name_mode = NameMode::parse(&cstr_to_string(mode));
-            c.display.name_size = i64::from(size).clamp(MIN_NAME_SIZE, MAX_NAME_SIZE);
-            c.display.name_align = NameAlign::parse(&cstr_to_string(align));
-            c.display.name_color = crate::config::normalize_color(&cstr_to_string(color)).unwrap_or_else(|| crate::config::DEFAULT_NAME_COLOR.to_string());
-            c.display.name_outline_color = crate::config::normalize_color(&cstr_to_string(outline_color)).unwrap_or_else(|| crate::config::DEFAULT_NAME_OUTLINE_COLOR.to_string());
-            c.display.name_outline = i64::from(outline).clamp(0, crate::config::MAX_NAME_OUTLINE);
-            c.display.name_gap = i64::from(gap).clamp(0, MAX_NAME_GAP);
-            c.display.name_dx = i64::from(dx).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
-            c.display.name_dy = i64::from(dy).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
+        let mode = NameMode::parse(&cstr_to_string(mode));
+        let align = NameAlign::parse(&cstr_to_string(align));
+        let color = crate::config::normalize_color(&cstr_to_string(color)).unwrap_or_else(|| crate::config::DEFAULT_NAME_COLOR.to_string());
+        let outline_color = crate::config::normalize_color(&cstr_to_string(outline_color)).unwrap_or_else(|| crate::config::DEFAULT_NAME_OUTLINE_COLOR.to_string());
+        let ok = lock(&p.config).edit_display(target_user(user_id).as_deref(), |d| {
+            d.name_mode = mode;
+            d.name_size = i64::from(size).clamp(MIN_NAME_SIZE, MAX_NAME_SIZE);
+            d.name_align = align;
+            d.name_color = color;
+            d.name_outline_color = outline_color;
+            d.name_outline = i64::from(outline).clamp(0, crate::config::MAX_NAME_OUTLINE);
+            d.name_gap = i64::from(gap).clamp(0, MAX_NAME_GAP);
+            d.name_dx = i64::from(dx).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
+            d.name_dy = i64::from(dy).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
+        });
+        if ok {
+            p.save_config();
         }
-        p.save_config();
     });
 }
 
-/// アイコンの大きさ（大・中・小・そのまま）を変えて保存し、Discordアイコンの人にすぐ反映する
+/// アイコンの大きさ（大・中・小・そのまま）を変えて保存し、Discordアイコンの人にすぐ反映する（`user_id` があればその人だけ）
 #[no_mangle]
-pub unsafe extern "C" fn dvo_set_icon_size(size: *const c_char) {
+pub unsafe extern "C" fn dvo_set_icon_size(size: *const c_char, user_id: *const c_char) {
     guard("dvo_set_icon_size", || {
         let size = IconSize::parse(&cstr_to_string(size));
         let p = plugin();
-        lock(&p.config).display.icon_size = size;
-        p.save_config();
-        manager::apply_icon_size();
+        let target = target_user(user_id);
+        let ok = lock(&p.config).edit_display(target.as_deref(), |d| d.icon_size = size);
+        if ok {
+            p.save_config();
+            manager::apply_icon_size(target.as_deref());
+        }
     });
 }
 
