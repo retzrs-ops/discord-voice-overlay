@@ -153,6 +153,8 @@ extern "C" {
         hotkey_data: *mut obs_data_t,
     ) -> *mut obs_source_t;
     pub fn obs_source_release(source: *mut obs_source_t);
+    pub fn obs_source_get_ref(source: *mut obs_source_t) -> *mut obs_source_t;
+    pub fn obs_source_remove(source: *mut obs_source_t);
     pub fn obs_get_source_by_name(name: *const c_char) -> *mut obs_source_t;
     pub fn obs_source_get_name(source: *const obs_source_t) -> *const c_char;
     pub fn obs_source_get_unversioned_id(source: *const obs_source_t) -> *const c_char;

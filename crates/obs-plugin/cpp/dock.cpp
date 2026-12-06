@@ -19,6 +19,7 @@
 #include <QSpinBox>
 #include <QFrame>
 #include <QGridLayout>
+#include <QHBoxLayout>
 #include <QHash>
 #include <QImage>
 #include <QJsonArray>
@@ -50,6 +51,7 @@ void dvo_log_info(const char *msg);
 void dvo_set_display(const char *effect, int intensity);
 void dvo_set_icon_size(const char *size);
 void dvo_arrange();
+void dvo_arrange_column();
 void dvo_set_member_image(const char *user_id, const char *mode, const char *silent, const char *talk);
 }
 
@@ -123,6 +125,7 @@ private:
 	QSlider *intensity_ = nullptr;
 	QComboBox *iconSize_ = nullptr;
 	QPushButton *arrange_ = nullptr;
+	QPushButton *arrangeColumn_ = nullptr;
 	bool syncing_ = false;
 	bool displayLoaded_ = false;
 	bool configured_ = false;
@@ -299,9 +302,14 @@ private:
 		addRow(QStringLiteral("アイコンの大きさ"), iconSize_);
 		d->addLayout(form);
 		d->addWidget(note(QStringLiteral("アイコンの大きさは、Discordのアイコンを使っている人だけに効きます。")));
-		arrange_ = new QPushButton(QStringLiteral("整列する"));
+		auto *arrangeRow = new QHBoxLayout();
+		arrange_ = new QPushButton(QStringLiteral("横に整列"));
 		arrange_->setToolTip(QStringLiteral("全員を、入った順に左から右へ、下をそろえて並べ直します（押した時だけ動きます）"));
-		d->addWidget(arrange_);
+		arrangeColumn_ = new QPushButton(QStringLiteral("縦に整列"));
+		arrangeColumn_->setToolTip(QStringLiteral("全員を、入った順に上から下へ、左をそろえて並べ直します（押した時だけ動きます）"));
+		arrangeRow->addWidget(arrange_);
+		arrangeRow->addWidget(arrangeColumn_);
+		d->addLayout(arrangeRow);
 		b->addWidget(displayBox_);
 
 		// 参加者を並べるシーン
@@ -388,6 +396,7 @@ private:
 			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData());
 		});
 		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
+		QObject::connect(arrangeColumn_, &QPushButton::clicked, this, []() { dvo_arrange_column(); });
 		QObject::connect(scene_, &QComboBox::activated, this, [this](int index) {
 			const QString name = scene_->itemData(index).toString();
 			if (name.isEmpty())

@@ -242,6 +242,20 @@ unsafe fn remove_group_if_empty(scene: *mut obs_scene_t) {
     }
 }
 
+/// 参加者の項目をシーンから外し、その元のソースも消す（参加者ごとの専用ソースなので安全）。
+/// OBS 31 で、項目を消してもアイコンが残る報告があったための念押し
+unsafe fn remove_participant(f: &Found) {
+    let src = ffi::obs_sceneitem_get_source(f.item);
+    // 項目を消すとソースの参照も外れることがあるので、先に参照を確保しておく
+    let held = if src.is_null() { ptr::null_mut() } else { ffi::obs_source_get_ref(src) };
+    ffi::obs_sceneitem_remove(f.item);
+    if !held.is_null() {
+        ffi::obs_source_remove(held);
+        ffi::obs_source_release(held);
+    }
+    log_info(&format!("「{}」さんを消しました", f.user_id));
+}
+
 unsafe fn release_all(found: Vec<Found>) {
     for f in found {
         ffi::obs_sceneitem_release(f.item);
@@ -560,7 +574,7 @@ unsafe fn sync(p: &Plugin) {
         for f in &to_remove {
             remember_transform(p, f, true);
             lock(&PENDING).retain(|u| *u != f.user_id);
-            ffi::obs_sceneitem_remove(f.item);
+            remove_participant(f);
             changed = true;
         }
         for m in members.iter() {
@@ -578,6 +592,28 @@ unsafe fn sync(p: &Plugin) {
         }
     });
     release_all(to_remove);
+    // 数え直し：いるはずのない人（や同じ人の2つ目）が残っていたら、もう一度消す
+    let leftover = items_in(scene);
+    let mut seen = HashSet::new();
+    let mut again = false;
+    for f in &leftover {
+        let wanted = members.iter().any(|m| m.user_id == f.user_id);
+        if !wanted || !seen.insert(f.user_id.clone()) {
+            log_warn(&format!("「{}」さんがシーンに残っています。もう一度消します", f.user_id));
+            remove_participant(f);
+            again = true;
+        }
+    }
+    release_all(leftover);
+    if again {
+        changed = true;
+        let n = items_in(scene);
+        let bad = n.iter().filter(|f| !members.iter().any(|m| m.user_id == f.user_id)).count();
+        release_all(n);
+        if bad > 0 {
+            log_warn(&format!("消したあとも {bad} 人分が残っています"));
+        }
+    }
     let refs: Vec<(&Found, Transform)> = keep.iter().map(|(f, t)| (f, *t)).collect();
     restore_all(&refs);
     let none_left = keep.is_empty();
@@ -721,8 +757,17 @@ pub unsafe fn apply_icon_size() {
     });
 }
 
-/// 全員を入った順に左から右へ、下端をそろえて並べ直す（画面スレッドで呼ぶ。押した時だけ）。位置は保存する
-pub unsafe fn arrange_all() {
+/// 並べ方
+#[derive(Clone, Copy)]
+pub enum ArrangeMode {
+    /// 入った順に左から右へ、下端をそろえる
+    Row,
+    /// 入った順に上から下へ、左端をそろえる
+    Column,
+}
+
+/// 全員を入った順に並べ直す（画面スレッドで呼ぶ。押した時だけ）。位置は保存する
+pub unsafe fn arrange_all(mode: ArrangeMode) {
     let p = plugin();
     let order: Vec<String> = lock(&p.manager).members.iter().map(|m| m.user_id.clone()).collect();
     relayout(|found, cw, ch, moved| {
@@ -736,7 +781,10 @@ pub unsafe fn arrange_all() {
             }
         }
         let sizes: Vec<(f32, f32)> = list.iter().map(|(_, r)| (r.w, r.h)).collect();
-        let plans = layout::plan_row(cw, ch, &sizes);
+        let plans = match mode {
+            ArrangeMode::Row => layout::plan_row(cw, ch, &sizes),
+            ArrangeMode::Column => layout::plan_column(cw, ch, &sizes),
+        };
         for ((f, _), pl) in list.iter().zip(plans) {
             let cur = read_transform(f);
             let want = Transform { x: pl.x, y: pl.y, sx: cur.sx * pl.k, sy: cur.sy * pl.k };
@@ -744,7 +792,11 @@ pub unsafe fn arrange_all() {
             moved.push((f.item, want));
             lock(&PENDING).retain(|u| *u != f.user_id);
         }
-        log_info(&format!("{} 人を入った順に並べ直しました", list.len()));
+        let how = match mode {
+            ArrangeMode::Row => "横に",
+            ArrangeMode::Column => "縦に",
+        };
+        log_info(&format!("{} 人を入った順に{how}並べ直しました", list.len()));
     });
 }
 

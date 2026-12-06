@@ -136,6 +136,28 @@ pub fn plan_row(cw: f32, ch: f32, sizes: &[(f32, f32)]) -> Vec<Placement> {
         .collect()
 }
 
+/// 全員（入った順の表示の大きさ）を、左端 x=20 にそろえて上から下へ1列に並べ直す。結果は入力と同じ順。
+/// 上端は `TOP_MARGIN`、人と人の間は `GAP`。収まらない時は、全員を同じ倍率でまとめて縮める
+pub fn plan_column(cw: f32, ch: f32, sizes: &[(f32, f32)]) -> Vec<Placement> {
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let total_h: f32 = sizes.iter().map(|s| s.1).sum();
+    let max_w = sizes.iter().map(|s| s.0).fold(1.0_f32, f32::max);
+    let avail_h = (ch - TOP_MARGIN - BOTTOM_MARGIN - GAP * (sizes.len() - 1) as f32).max(1.0);
+    let avail_w = (cw - LEFT_MARGIN * 2.0).max(1.0);
+    let k = (avail_h / total_h.max(1.0)).min(avail_w / max_w).min(1.0);
+    let mut y = TOP_MARGIN;
+    sizes
+        .iter()
+        .map(|&(_, h)| {
+            let p = Placement { x: LEFT_MARGIN, y, k };
+            y += h * k + GAP;
+            p
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +305,38 @@ mod tests {
     fn next_ignores_others_outside_screen() {
         let o = [Rect { x: 5000.0, y: 0.0, w: 100.0, h: 100.0 }];
         assert_eq!(plan_next(CW, CH, 200.0, 300.0, &o).x, LEFT_MARGIN);
+    }
+
+    #[test]
+    fn column_is_top_to_bottom_with_common_left() {
+        let v = plan_column(CW, CH, &[(200.0, 300.0), (100.0, 100.0), (160.0, 160.0)]);
+        assert_eq!(v[0].y, TOP_MARGIN);
+        assert_eq!(v[1].y, TOP_MARGIN + 300.0 + GAP);
+        assert_eq!(v[2].y, TOP_MARGIN + 300.0 + GAP + 100.0 + GAP);
+        for p in &v {
+            assert_eq!(p.x, LEFT_MARGIN);
+            assert_eq!(p.k, 1.0);
+        }
+    }
+
+    #[test]
+    fn column_shrinks_equally_when_too_tall_and_stays_inside() {
+        let sizes = vec![(256.0, 256.0); 6];
+        let v = plan_column(CW, CH, &sizes);
+        let k = v[0].k;
+        assert!(k < 1.0);
+        let mut prev_bottom = 0.0;
+        for (p, &(w, h)) in v.iter().zip(&sizes) {
+            assert_eq!(p.k, k);
+            let r = Rect { x: p.x, y: p.y, w: w * p.k, h: h * p.k };
+            assert!(fits(&r, CW, CH));
+            assert!(r.y >= prev_bottom);
+            prev_bottom = r.bottom() + GAP - 0.01;
+        }
+    }
+
+    #[test]
+    fn column_empty_is_empty() {
+        assert!(plan_column(CW, CH, &[]).is_empty());
     }
 }

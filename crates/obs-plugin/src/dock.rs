@@ -267,7 +267,13 @@ pub unsafe extern "C" fn dvo_set_icon_size(size: *const c_char) {
 /// 全員を入った順に左から右へ並べ直す（押した時だけ動かす）
 #[no_mangle]
 pub extern "C" fn dvo_arrange() {
-    guard("dvo_arrange", || unsafe { manager::arrange_all() });
+    guard("dvo_arrange", || unsafe { manager::arrange_all(manager::ArrangeMode::Row) });
+}
+
+/// 全員を入った順に上から下へ並べ直す（押した時だけ動かす）
+#[no_mangle]
+pub extern "C" fn dvo_arrange_column() {
+    guard("dvo_arrange_column", || unsafe { manager::arrange_all(manager::ArrangeMode::Column) });
 }
 
 /// 参加者ひとりの絵の設定を変えて保存し、並んでいるソースにも反映する
