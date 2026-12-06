@@ -368,7 +368,13 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
                     }
                 }
             }
-            st.size = st.tex.iter().flatten().next().map(|t| (t.w, t.h)).unwrap_or((0, 0));
+            let new_size = st.tex.iter().flatten().next().map(|t| (t.w, t.h)).unwrap_or((0, 0));
+            let changed = new_size != st.size;
+            st.size = new_size;
+            if changed && new_size != (0, 0) {
+                // 大きさが分かった・変わったので、画面内に収まっているか画面スレッドで調べてもらう
+                ffi::obs_queue_task(ffi::OBS_TASK_UI, crate::manager::check_layout, std::ptr::null_mut(), false);
+            }
         }
 
         let pick = |i: usize| st.tex[i].as_ref();

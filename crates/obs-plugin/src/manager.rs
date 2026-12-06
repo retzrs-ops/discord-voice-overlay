@@ -5,6 +5,7 @@
 //! OBSを閉じた時にシーンに残ったソースは、次の起動時に片づける。
 
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -12,6 +13,7 @@ use std::sync::atomic::Ordering;
 use discord_voice::{Member, VoiceEvent};
 
 use crate::config::{ImageMode, Transform};
+use crate::layout::{self, Rect};
 use crate::ffi::{self, obs_scene_t, obs_sceneitem_t, obs_source_t, Vec2};
 use crate::plugin::{cstr_to_string, cstring, guard, lock, log_info, log_warn, plugin, Plugin};
 use crate::source::{self, get_str, SOURCE_ID};
@@ -149,6 +151,7 @@ unsafe fn remember_transform(p: &Plugin, f: &Found) {
 unsafe fn clear_all(p: &Plugin) {
     let mut found = Vec::new();
     ffi::obs_enum_scenes(collect_in_scene, &mut found as *mut _ as *mut c_void);
+    lock(&CHECKED).clear();
     if found.is_empty() {
         return;
     }
@@ -249,9 +252,9 @@ unsafe fn sync(p: &Plugin) {
     }
     release_all(found);
 
-    for (idx, m) in members.iter().enumerate() {
+    for m in members.iter() {
         if !shown.contains(&m.user_id) {
-            add_member(p, scene_src, scene, m, idx);
+            add_member(p, scene_src, scene, m);
             changed = true;
         }
     }
@@ -273,7 +276,7 @@ unsafe fn unique_name(base: &str) -> String {
     unreachable!()
 }
 
-unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_scene_t, m: &Member, idx: usize) {
+unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_scene_t, m: &Member) {
     let cfg = {
         let mut c = lock(&p.config);
         let e = c.members.entry(m.user_id.clone()).or_default();
@@ -305,12 +308,88 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
     }
 
     let t = cfg.transform.unwrap_or_else(|| {
-        // 初めての人は、画面の下の方に左から並べる
+        // 初めての人は、まず左下に置く（絵の大きさが分かったら check_layout が画面内に収める）
         let h = ffi::obs_source_get_height(scene_src) as f32;
         let s = if cfg.image_mode == ImageMode::Avatar { 0.6 } else { 1.0 };
-        Transform { x: 40.0 + idx as f32 * 180.0, y: (h - 220.0).max(0.0), sx: s, sy: s }
+        Transform { x: layout::LEFT_MARGIN, y: (h - layout::BOTTOM_MARGIN - 200.0 * s).max(0.0), sx: s, sy: s }
     });
+    lock(&CHECKED).retain(|(u, _)| *u != m.user_id);
     ffi::obs_sceneitem_set_pos(item, &Vec2 { x: t.x, y: t.y });
     ffi::obs_sceneitem_set_scale(item, &Vec2 { x: t.sx, y: t.sy });
     log_info(&format!("「{name}」を追加しました"));
+}
+
+// ---- 絵を画面内に収める ----
+
+/// 参加者ごとに、最後に枠内かどうかを調べた時の絵の大きさ（同じ大きさのうちは繰り返さない）
+static CHECKED: Mutex<Vec<(String, (u32, u32))>> = Mutex::new(Vec::new());
+
+/// 絵の大きさが決まった・変わった時に、画面スレッドで呼ぶ（source.rs から予約される）。
+/// 画面内に収まっていない参加者だけを、縮めて左下に置き直す。収まっている人には触らない。
+pub unsafe extern "C" fn check_layout(_param: *mut c_void) {
+    guard("check_layout", || {
+        let p = plugin();
+        if !p.alive.load(Ordering::SeqCst) || !lock(&p.manager).ready {
+            return;
+        }
+        let scene_src = target_scene(p);
+        if scene_src.is_null() {
+            return;
+        }
+        let (cw, ch) = (ffi::obs_source_get_width(scene_src) as f32, ffi::obs_source_get_height(scene_src) as f32);
+        let found = items_in(ffi::obs_scene_from_source(scene_src));
+        if cw > 0.0 && ch > 0.0 {
+            fix_layout(&found, cw, ch);
+        }
+        release_all(found);
+        ffi::obs_source_release(scene_src);
+    });
+}
+
+unsafe fn item_rect(item: *mut obs_sceneitem_t) -> Option<Rect> {
+    let src = ffi::obs_sceneitem_get_source(item);
+    let (iw, ih) = (ffi::obs_source_get_width(src) as f32, ffi::obs_source_get_height(src) as f32);
+    if iw <= 0.0 || ih <= 0.0 {
+        return None;
+    }
+    let mut pos = Vec2::default();
+    let mut scale = Vec2::default();
+    ffi::obs_sceneitem_get_pos(item, &mut pos);
+    ffi::obs_sceneitem_get_scale(item, &mut scale);
+    Some(Rect { x: pos.x, y: pos.y, w: iw * scale.x.abs(), h: ih * scale.y.abs() })
+}
+
+unsafe fn fix_layout(found: &[Found], cw: f32, ch: f32) {
+    for f in found {
+        let src = ffi::obs_sceneitem_get_source(f.item);
+        let size = (ffi::obs_source_get_width(src), ffi::obs_source_get_height(src));
+        if size.0 == 0 || size.1 == 0 {
+            continue;
+        }
+        {
+            let mut checked = lock(&CHECKED);
+            match checked.iter_mut().find(|(u, _)| *u == f.user_id) {
+                Some((_, s)) if *s == size => continue,
+                Some((_, s)) => *s = size,
+                None => checked.push((f.user_id.clone(), size)),
+            }
+        }
+        let Some(r) = item_rect(f.item) else { continue };
+        if layout::fits(&r, cw, ch) {
+            continue;
+        }
+        // すでに枠内にいる他の人の範囲
+        let others: Vec<Rect> = found
+            .iter()
+            .filter(|o| o.item != f.item)
+            .filter_map(|o| item_rect(o.item))
+            .filter(|o| layout::fits(o, cw, ch))
+            .collect();
+        let pl = layout::plan(cw, ch, r.w, r.h, &others);
+        let mut scale = Vec2::default();
+        ffi::obs_sceneitem_get_scale(f.item, &mut scale);
+        ffi::obs_sceneitem_set_scale(f.item, &Vec2 { x: scale.x * pl.k, y: scale.y * pl.k });
+        ffi::obs_sceneitem_set_pos(f.item, &Vec2 { x: pl.x, y: pl.y });
+        log_info(&format!("「{}」の絵を画面内に収めました", f.user_id));
+    }
 }

@@ -6,7 +6,7 @@ Discord のボイスチャンネル（VC）に入っている人を、OBS の画
 ## 動く環境
 
 - Windows（64bit）
-- OBS Studio 32 以降
+- OBS Studio 31 以降（31.0.0 と 32 で確認する予定です。それより前の版は、ドックが出ません）
 - Discord のデスクトップアプリ（ブラウザ版では使えません）
 
 ## 入れ方
@@ -111,7 +111,7 @@ OBS を閉じてから、Windows の **設定** → **アプリ** → **イン�
 ## ソースからビルドする（開発者向け）
 
 - Rust（stable、`x86_64-pc-windows-msvc`）と、C++ のビルドツール（Visual Studio 2022 Build Tools の「C++ によるデスクトップ開発」）を入れます。
-- ドック（Qt6）の部分のビルドには、OBS 公式の obs-deps の Qt6 が要ります。[obs-deps のリリース](https://github.com/obsproject/obs-deps/releases) から `windows-deps-qt6-<日付>-x64.zip`（Qt の版が OBS と同じもの。OBS 32 は Qt 6.11）を取り、空のフォルダ（例：`C:\t\deps\qt`）に展開します。場所は環境変数 `DVO_QT_DIR` で変えられます（既定は `C:\t\deps\qt`）。見つからない時は、ドックなしでビルドします（`cargo test` だけなら Qt は要りません）。実行時の Qt の dll は OBS のものを使うので、同梱しません。
+- ドック（Qt6）の部分のビルドには、OBS 公式の obs-deps の Qt6 が要ります。[obs-deps のリリース](https://github.com/obsproject/obs-deps/releases) から `windows-deps-qt6-<日付>-x64.zip`（配布物の日付は `2024-09-12`、Qt 6.6.3。OBS 31 と同じ Qt です。Qt は古い版で作ったものが新しい版の上でも動くので、OBS 31 と 32 の両方で使えます）を取り、空のフォルダ（例：`C:\t\deps\qt`）に展開します。場所は環境変数 `DVO_QT_DIR` で変えられます（既定は `C:\t\deps\qt`）。見つからない時は、ドックなしでビルドします（`cargo test` だけなら Qt は要りません）。実行時の Qt の dll は OBS のものを使うので、同梱しません。
 - テスト：`cargo test`
 - 開発用に OBS へ入れる：OBS を閉じてから `tools/install-dev.ps1` を実行します。
 - インストーラ（setup.exe）を作る：`tools/build-installer.ps1`（Inno Setup 6 が必要です）。

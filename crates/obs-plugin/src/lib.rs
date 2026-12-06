@@ -9,6 +9,7 @@
 pub mod anim;
 pub mod config;
 pub mod images;
+pub mod layout;
 pub mod outline;
 
 #[cfg(not(test))]
