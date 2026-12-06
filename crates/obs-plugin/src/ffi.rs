@@ -212,4 +212,6 @@ extern "C" {
     pub fn obs_frontend_add_event_callback(callback: unsafe extern "C" fn(c_int, *mut c_void), private_data: *mut c_void);
     pub fn obs_frontend_remove_event_callback(callback: unsafe extern "C" fn(c_int, *mut c_void), private_data: *mut c_void);
     pub fn obs_frontend_get_current_scene() -> *mut obs_source_t;
+    /// OBS 30 以降。widget は QWidget*（OBSが持ち主になる）
+    pub fn obs_frontend_add_dock_by_id(id: *const c_char, title: *const c_char, widget: *mut c_void) -> bool;
 }

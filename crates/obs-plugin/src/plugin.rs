@@ -22,6 +22,10 @@ pub struct Plugin {
     pub queue: Mutex<Vec<VoiceEvent>>,
     pub discord: Mutex<Option<discord_voice::Handle>>,
     pub alive: AtomicBool,
+    /// ドックに見せる、いまの接続の様子（やさしい文）
+    pub status: Mutex<String>,
+    /// Client ID・Client Secret が保存済みか
+    pub configured: AtomicBool,
 }
 
 static PLUGIN: OnceLock<Plugin> = OnceLock::new();
@@ -38,6 +42,8 @@ pub fn plugin() -> &'static Plugin {
             queue: Mutex::new(Vec::new()),
             discord: Mutex::new(None),
             alive: AtomicBool::new(false),
+            status: Mutex::new("Discordにつなごうとしています…".to_string()),
+            configured: AtomicBool::new(false),
         }
     })
 }
@@ -67,6 +73,24 @@ pub fn log_info(msg: &str) {
 }
 pub fn log_warn(msg: &str) {
     blog(ffi::LOG_WARNING, msg)
+}
+
+/// Discordとの接続を（作り直して）始める。古い接続があれば止めて終わりを待つ。画面スレッドから呼ぶ
+pub fn start_discord(p: &Plugin) {
+    let mut g = lock(&p.discord);
+    *g = None;
+    *lock(&p.status) = "Discordにつなごうとしています…".to_string();
+    match CredentialStore::default_location() {
+        Ok(store) => {
+            let has = matches!(store.load(), Ok(Some(_)));
+            p.configured.store(has, Ordering::SeqCst);
+            if !has {
+                log_warn("Client ID と Client Secret が未設定です。OBSのドック「Discordボイスオーバーレイ」で設定してください");
+            }
+            *g = Some(discord_voice::spawn(store, on_voice_event));
+        }
+        Err(e) => log_warn(&format!("保存場所が分かりません: {e}")),
+    }
 }
 
 /// OBSから呼ばれる関数の中でパニックしてもOBSを落とさない
@@ -108,6 +132,14 @@ fn on_voice_event(ev: VoiceEvent) {
                     Status::Stopped { reason } => format!("Discord接続を止めました: {reason}"),
                 };
                 log_info(&msg);
+                let shown = match s {
+                    Status::Connecting => "Discordにつなごうとしています…".to_string(),
+                    Status::WaitingForApproval => "Discordアプリに許可の画面を出しました。Discordで「認証」を押してください".to_string(),
+                    Status::Ready { me } => format!("つながりました（{}）", me.username),
+                    Status::Disconnected { .. } => "Discordとの接続が切れました。自動でつなぎ直します".to_string(),
+                    Status::Stopped { reason } => format!("つなげませんでした。設定を確かめてください（{reason}）"),
+                };
+                *lock(&p.status) = shown;
                 return;
             }
             VoiceEvent::SpeakingStart { user_id } => {
@@ -118,7 +150,13 @@ fn on_voice_event(ev: VoiceEvent) {
                 lock(&p.talking).insert(user_id.clone(), false);
                 return;
             }
-            VoiceEvent::ChannelChanged(_) => lock(&p.talking).clear(),
+            VoiceEvent::ChannelChanged(c) => {
+                lock(&p.talking).clear();
+                *lock(&p.status) = match c {
+                    Some(c) => format!("つながっています。ボイスチャンネル「{}」に参加中です", c.name),
+                    None => "つながっています。ボイスチャンネル（VC）にはまだ入っていません".to_string(),
+                };
+            }
             VoiceEvent::MemberLeft { user_id } => {
                 lock(&p.talking).remove(user_id);
             }
@@ -171,19 +209,17 @@ pub extern "C" fn obs_module_load() -> bool {
             crate::source::register();
             ffi::obs_frontend_add_event_callback(manager::on_frontend_event, std::ptr::null_mut());
         }
-        match CredentialStore::default_location() {
-            Ok(store) => {
-                if matches!(store.load(), Ok(None)) {
-                    log_warn("Client ID と Client Secret が未設定です（設定画面は手順4で作る予定。いまは rpc-log で設定してください）");
-                }
-                *lock(&p.discord) = Some(discord_voice::spawn(store, on_voice_event));
-            }
-            Err(e) => log_warn(&format!("保存場所が分かりません: {e}")),
-        }
+        start_discord(p);
         log_info(&format!("読み込みました（版 {}）", env!("CARGO_PKG_VERSION")));
         true
     })
     .unwrap_or(false)
+}
+
+/// 全部のモジュールを読み込んだ後に呼ばれる。OBSの画面（ドック）はここで足す
+#[no_mangle]
+pub extern "C" fn obs_module_post_load() {
+    guard("obs_module_post_load", || crate::dock::add_dock());
 }
 
 #[no_mangle]

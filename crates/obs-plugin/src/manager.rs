@@ -161,6 +161,19 @@ unsafe fn clear_all(p: &Plugin) {
     p.save_config();
 }
 
+/// 並べるシーンを変える（画面スレッドで呼ぶ）。前のシーンの参加者は片づけて、新しいシーンに並べ直す
+pub unsafe fn change_scene(name: &str) {
+    let p = plugin();
+    if lock(&p.config).target_scene.as_deref() == Some(name) {
+        return;
+    }
+    clear_all(p);
+    lock(&p.config).target_scene = Some(name.to_string());
+    p.save_config();
+    log_info(&format!("参加者はシーン「{name}」に並べます"));
+    sync(p);
+}
+
 /// 参加者を並べるシーン（参照つき）。設定のシーンが無ければ、いまのシーンを使って覚える
 unsafe fn target_scene(p: &Plugin) -> *mut obs_source_t {
     let name = lock(&p.config).target_scene.clone();

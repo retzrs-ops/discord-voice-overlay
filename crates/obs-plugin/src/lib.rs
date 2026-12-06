@@ -12,6 +12,8 @@ pub mod images;
 pub mod outline;
 
 #[cfg(not(test))]
+mod dock;
+#[cfg(not(test))]
 mod ffi;
 #[cfg(not(test))]
 mod manager;

@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "discord-voice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rpassword",
  "serde",
@@ -369,8 +369,9 @@ dependencies = [
 
 [[package]]
 name = "obs-plugin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "cc",
  "discord-voice",
  "image",
  "serde",

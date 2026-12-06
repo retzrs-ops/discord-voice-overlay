@@ -1,0 +1,214 @@
+//! 設定ドック（C++/Qt、`cpp/dock.cpp`）とのつなぎ。
+//!
+//! 画面の部品は C++ だけで作り、中身の処理（状態・保存・つなぎ直し・シーン切り替え）はこのファイルの
+//! `dvo_*` 関数（C の関数）として Rust に置く。これらはすべて OBS の画面スレッド（Qt のメインスレッド）から呼ばれる。
+//! Qt が無い環境で作った時（`dvo_dock` が無効）は、ドックを足さずにログだけ出す。
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+
+use discord_voice::{CredentialStore, Credentials};
+use serde_json::json;
+
+use crate::ffi;
+use crate::images::{self, Rgba};
+use crate::manager;
+use crate::plugin::{cstr_to_string, guard, lock, log_info, log_warn, plugin, start_discord};
+
+#[cfg(dvo_dock)]
+extern "C" {
+    /// C++ 側。QWidget* を返す
+    fn dvo_dock_create() -> *mut c_void;
+}
+
+const DOCK_ID: &CStr = c"discord-voice-overlay-dock";
+const DOCK_TITLE: &CStr = c"Discordボイスオーバーレイ";
+
+pub fn add_dock() {
+    #[cfg(dvo_dock)]
+    unsafe {
+        let w = dvo_dock_create();
+        if w.is_null() || !ffi::obs_frontend_add_dock_by_id(DOCK_ID.as_ptr(), DOCK_TITLE.as_ptr(), w) {
+            log_warn("設定ドックを追加できませんでした");
+        } else {
+            log_info("設定ドックを追加しました（表示メニューの「ドック」から出し入れできます）");
+        }
+    }
+    #[cfg(not(dvo_dock))]
+    {
+        let _ = (DOCK_ID, DOCK_TITLE);
+        log_warn("設定ドックなしで作られた版です（Qt が無い環境でビルドされました）");
+    }
+}
+
+// ---- C++ に返す文字列・画像の置き場（返した後も次の呼び出しまで有効）----
+
+static SNAPSHOT: Mutex<Option<CString>> = Mutex::new(None);
+static MESSAGE: Mutex<Option<CString>> = Mutex::new(None);
+static AVATAR_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn keep(slot: &Mutex<Option<CString>>, s: &str) -> *const c_char {
+    let c = CString::new(s.replace('\0', "")).unwrap_or_default();
+    let mut g = lock(slot);
+    *g = Some(c);
+    g.as_ref().map(|c| c.as_ptr()).unwrap_or(c"".as_ptr())
+}
+
+// ---- アイコン（裏のスレッドで取ってくる）----
+
+enum Avatar {
+    Loading,
+    Failed,
+    Ready(Rgba),
+}
+
+static AVATARS: Mutex<Option<HashMap<String, Avatar>>> = Mutex::new(None);
+
+// ---- シーン一覧 ----
+
+unsafe extern "C" fn collect_scene_name(param: *mut c_void, scene_src: *mut ffi::obs_source_t) -> bool {
+    let out = &mut *(param as *mut Vec<String>);
+    out.push(cstr_to_string(ffi::obs_source_get_name(scene_src)));
+    true
+}
+
+fn scene_names() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    unsafe { ffi::obs_enum_scenes(collect_scene_name, &mut names as *mut _ as *mut c_void) };
+    names.sort();
+    names
+}
+
+// ---- C++ から呼ばれる関数 ----
+
+/// ドックに見せる、いまの全部の様子（JSON）
+#[no_mangle]
+pub extern "C" fn dvo_snapshot_json() -> *const c_char {
+    guard("dvo_snapshot_json", || {
+        let p = plugin();
+        let configured = p.configured.load(Ordering::SeqCst);
+        let status = if configured {
+            lock(&p.status).clone()
+        } else {
+            "最初の設定がまだです。下の案内にそって、設定してください".to_string()
+        };
+        let talking = lock(&p.talking).clone();
+        let members: Vec<_> = lock(&p.manager)
+            .members
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.user_id,
+                    "name": m.display_name,
+                    "avatar_url": m.avatar_url(64),
+                    "speaking": talking.get(&m.user_id).copied().unwrap_or(false),
+                })
+            })
+            .collect();
+        let scene = lock(&p.config).target_scene.clone().unwrap_or_default();
+        let v = json!({
+            "status": status,
+            "configured": configured,
+            "scene": scene,
+            "scenes": scene_names(),
+            "members": members,
+        });
+        keep(&SNAPSHOT, &v.to_string())
+    })
+    .unwrap_or(c"{}".as_ptr())
+}
+
+/// アイコン画像（RGBA・アルファ乗算済み）。まだ無ければ null を返し、裏で取ってくる
+#[no_mangle]
+pub unsafe extern "C" fn dvo_avatar_rgba(url: *const c_char, w: *mut c_int, h: *mut c_int) -> *const u8 {
+    guard("dvo_avatar_rgba", || {
+        let url = cstr_to_string(url);
+        let mut g = lock(&AVATARS);
+        let map = g.get_or_insert_with(HashMap::new);
+        match map.get(&url) {
+            Some(Avatar::Ready(img)) => {
+                let mut buf = lock(&AVATAR_BUF);
+                buf.clear();
+                buf.extend_from_slice(&img.data);
+                *w = img.width as c_int;
+                *h = img.height as c_int;
+                buf.as_ptr()
+            }
+            Some(_) => std::ptr::null(),
+            None => {
+                map.insert(url.clone(), Avatar::Loading);
+                std::thread::spawn(move || {
+                    let r = images::fetch_avatar(&url);
+                    let mut g = lock(&AVATARS);
+                    if let Some(map) = g.as_mut() {
+                        map.insert(url, r.map(Avatar::Ready).unwrap_or(Avatar::Failed));
+                    }
+                });
+                std::ptr::null()
+            }
+        }
+    })
+    .unwrap_or(std::ptr::null())
+}
+
+/// Client ID・Client Secret を保存して、つなぎ直す。うまくいけば空の文字、だめなら理由の文を返す
+#[no_mangle]
+pub unsafe extern "C" fn dvo_save_credentials(id: *const c_char, secret: *const c_char) -> *const c_char {
+    guard("dvo_save_credentials", || {
+        let id = cstr_to_string(id).trim().to_string();
+        let secret = cstr_to_string(secret).trim().to_string();
+        if id.is_empty() || secret.is_empty() {
+            return keep(&MESSAGE, "Client ID と Client Secret の両方を入れてください");
+        }
+        if !id.chars().all(|c| c.is_ascii_digit()) {
+            return keep(&MESSAGE, "Client ID は数字だけの長い番号です。もう一度コピーして貼り付けてください");
+        }
+        let store = match CredentialStore::default_location() {
+            Ok(s) => s,
+            Err(e) => return keep(&MESSAGE, &format!("保存する場所が見つかりません（{e}）")),
+        };
+        if let Err(e) = store.save(&Credentials::new(id, secret)) {
+            return keep(&MESSAGE, &format!("保存できませんでした（{e}）"));
+        }
+        log_info("Client ID と Client Secret を保存しました。Discordにつなぎ直します");
+        start_discord(plugin());
+        keep(&MESSAGE, "")
+    })
+    .unwrap_or(c"内部のエラーで保存できませんでした".as_ptr())
+}
+
+/// 保存した接続の情報を消して、つなぎを止める。うまくいけば空の文字
+#[no_mangle]
+pub extern "C" fn dvo_clear_credentials() -> *const c_char {
+    guard("dvo_clear_credentials", || {
+        let p = plugin();
+        let store = match CredentialStore::default_location() {
+            Ok(s) => s,
+            Err(e) => return keep(&MESSAGE, &format!("保存する場所が見つかりません（{e}）")),
+        };
+        if let Err(e) = store.delete() {
+            return keep(&MESSAGE, &format!("消せませんでした（{e}）"));
+        }
+        p.configured.store(false, Ordering::SeqCst);
+        log_info("保存した接続の情報を消しました");
+        // つなぎを止め（情報が無いので止まったまま）、画面の参加者も片づける
+        start_discord(p);
+        lock(&p.queue).push(discord_voice::VoiceEvent::ChannelChanged(None));
+        unsafe { manager::process_queue(std::ptr::null_mut()) };
+        keep(&MESSAGE, "")
+    })
+    .unwrap_or(c"内部のエラーで消せませんでした".as_ptr())
+}
+
+/// 参加者を並べるシーンを変える
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_scene(name: *const c_char) {
+    guard("dvo_set_scene", || {
+        let name = cstr_to_string(name);
+        if !name.is_empty() {
+            manager::change_scene(&name);
+        }
+    });
+}

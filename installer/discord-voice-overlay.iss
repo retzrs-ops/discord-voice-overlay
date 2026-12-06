@@ -37,8 +37,8 @@ UninstallDisplayIcon={app}\rpc-log.exe
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 
 [Messages]
-FinishedLabel=インストールが終わりました。最初に「Discord接続の設定」を開き、Discordとつないでください。
-FinishedLabelNoIcons=インストールが終わりました。最初に「Discord接続の設定」を開き、Discordとつないでください。
+FinishedLabel=インストールが終わりました。OBSを開き、画面のドック「Discordボイスオーバーレイ」で最初の設定を行ってください。
+FinishedLabelNoIcons=インストールが終わりました。OBSを開き、画面のドック「Discordボイスオーバーレイ」で最初の設定を行ってください。
 
 [Files]
 ; OBS用のプラグイン本体（ファイル名を discord-voice-overlay.dll に変えて入れる）
@@ -50,12 +50,8 @@ Source: "{#TargetDir}\release\rpc-log.exe"; DestDir: "{app}"; Flags: ignoreversi
 Name: "{commonappdata}\obs-studio\plugins\{#PluginDirName}\data"
 
 [Icons]
-Name: "{group}\Discord接続の設定"; Filename: "{app}\rpc-log.exe"; Comment: "Discordとつなぐ設定を行います"
+Name: "{group}\Discord接続の設定（予備）"; Filename: "{app}\rpc-log.exe"; Comment: "予備の設定ツールです。通常はOBSのドックで設定します"
 Name: "{group}\Discord接続の情報を消す"; Filename: "{app}\rpc-log.exe"; Parameters: "--reset"; Comment: "保存しているDiscordの接続情報を消します"
-
-[Run]
-; 入れ終わった後に設定ツールを開く（利用者の画面で動かすため runasoriginaluser）
-Filename: "{app}\rpc-log.exe"; Description: "Discord接続の設定を開く（最初にここを行ってください）"; Flags: postinstall skipifsilent runasoriginaluser nowait
 
 [UninstallDelete]
 ; 利用者の設定（%APPDATA%\DiscordVoiceOverlay）は残す
