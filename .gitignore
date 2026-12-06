@@ -1,0 +1,5 @@
+target/
+dist/
+.orchestra/
+新スレッド用_引継ぎメモ_*.md
+*.user
