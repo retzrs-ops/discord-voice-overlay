@@ -53,7 +53,7 @@ void dvo_set_scene(const char *name);
 void dvo_log_info(const char *msg);
 void dvo_set_display(const char *effect, int intensity);
 void dvo_set_icon_size(const char *size);
-void dvo_set_name(const char *mode, const char *size, const char *align, int gap, int dx, int dy);
+void dvo_set_name(const char *mode, int size, const char *align, int gap, int dx, int dy, const char *color, const char *outlineColor, int outline);
 void dvo_arrange();
 void dvo_arrange_column();
 void dvo_bring_inside();
@@ -130,11 +130,25 @@ private:
 	QSlider *intensity_ = nullptr;
 	QComboBox *iconSize_ = nullptr;
 	QComboBox *nameMode_ = nullptr;
-	QComboBox *nameSize_ = nullptr;
+	QSlider *nameSize_ = nullptr;
 	QComboBox *nameAlign_ = nullptr;
-	QSpinBox *nameGap_ = nullptr;
-	QSpinBox *nameDx_ = nullptr;
-	QSpinBox *nameDy_ = nullptr;
+	QPushButton *nameColor_ = nullptr;
+	QPushButton *nameOutlineColor_ = nullptr;
+	QSlider *nameOutline_ = nullptr;
+	QLabel *nameOutlineVal_ = nullptr;
+	QString nameColorVal_ = QStringLiteral("#FFFFFF");
+	QString nameOutlineColorVal_ = QStringLiteral("#000000");
+	QSlider *nameGap_ = nullptr;
+	QSlider *nameDx_ = nullptr;
+	QSlider *nameDy_ = nullptr;
+	QLabel *nameSizeVal_ = nullptr;
+	QLabel *nameGapVal_ = nullptr;
+	QLabel *nameDxVal_ = nullptr;
+	QLabel *nameDyVal_ = nullptr;
+	// 保存してある実際の値。スライダーの範囲の外でも、利用者が動かすまで書き換えない
+	int gapVal_ = 4;
+	int dxVal_ = 0;
+	int dyVal_ = 0;
 	QPushButton *arrange_ = nullptr;
 	QPushButton *arrangeColumn_ = nullptr;
 	QPushButton *bringInside_ = nullptr;
@@ -291,6 +305,20 @@ private:
 			form->addWidget(w, row, 1);
 			++row;
 		};
+		// スライダーの右に、いまの値を出す小さなラベルを置く
+		auto addSliderRow = [&](const QString &label, QSlider *sl, QLabel *val, const QString &unit) {
+			val->setMinimumWidth(56);
+			val->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+			auto refresh = [sl, val, unit](int) { val->setText(QStringLiteral("%1 %2").arg(sl->value()).arg(unit)); };
+			QObject::connect(sl, &QSlider::valueChanged, val, refresh);
+			refresh(0);
+			auto *w = new QWidget();
+			auto *h = new QHBoxLayout(w);
+			h->setContentsMargins(0, 0, 0, 0);
+			h->addWidget(sl, 1);
+			h->addWidget(val);
+			addRow(label, w);
+		};
 		effect_ = new QComboBox();
 		effect_->addItem(QStringLiteral("なし"), QStringLiteral("none"));
 		effect_->addItem(QStringLiteral("跳ねる"), QStringLiteral("bounce"));
@@ -319,32 +347,52 @@ private:
 		nameMode_->addItem(QStringLiteral("自由"), QStringLiteral("free"));
 		nameMode_->setToolTip(QStringLiteral("Discordの名前を、絵といっしょに表示します"));
 		addRow(QStringLiteral("名前の表示"), nameMode_);
-		nameSize_ = new QComboBox();
-		nameSize_->addItem(QStringLiteral("大"), QStringLiteral("large"));
-		nameSize_->addItem(QStringLiteral("中"), QStringLiteral("medium"));
-		nameSize_->addItem(QStringLiteral("小"), QStringLiteral("small"));
-		nameSize_->setToolTip(QStringLiteral("絵の幅に合わせた大きさになります"));
-		addRow(QStringLiteral("名前の文字の大きさ"), nameSize_);
+		nameSize_ = new QSlider(Qt::Horizontal);
+		nameSize_->setRange(5, 40);
+		nameSize_->setPageStep(1);
+		nameSize_->setValue(15);
+		nameSize_->setToolTip(QStringLiteral("絵の幅に対する、名前の文字の大きさです。右に行くほど大きくなります"));
+		nameSizeVal_ = new QLabel();
+		addSliderRow(QStringLiteral("名前の文字の大きさ"), nameSize_, nameSizeVal_, QStringLiteral("%"));
+		nameColor_ = new QPushButton();
+		nameColor_->setFixedSize(48, 22);
+		nameColor_->setToolTip(QStringLiteral("名前の文字の色です。押すと色を選べます"));
+		addRow(QStringLiteral("名前の文字の色"), nameColor_);
+		nameOutlineColor_ = new QPushButton();
+		nameOutlineColor_->setFixedSize(48, 22);
+		nameOutlineColor_->setToolTip(QStringLiteral("名前のふちどりの色です。押すと色を選べます"));
+		addRow(QStringLiteral("ふちどりの色"), nameOutlineColor_);
+		nameOutline_ = new QSlider(Qt::Horizontal);
+		nameOutline_->setRange(0, 10);
+		nameOutline_->setPageStep(1);
+		nameOutline_->setValue(3);
+		nameOutline_->setToolTip(QStringLiteral("ふちどりの太さです。0にするとふちどりなしになります"));
+		nameOutlineVal_ = new QLabel();
+		addSliderRow(QStringLiteral("ふちどりの太さ"), nameOutline_, nameOutlineVal_, QStringLiteral("px"));
 		nameAlign_ = new QComboBox();
 		nameAlign_->addItem(QStringLiteral("左そろえ"), QStringLiteral("left"));
 		nameAlign_->addItem(QStringLiteral("中央"), QStringLiteral("center"));
 		nameAlign_->addItem(QStringLiteral("右そろえ"), QStringLiteral("right"));
 		addRow(QStringLiteral("名前の左右の位置"), nameAlign_);
-		nameGap_ = new QSpinBox();
+		nameGap_ = new QSlider(Qt::Horizontal);
 		nameGap_->setRange(0, 200);
-		nameGap_->setSuffix(QStringLiteral(" px"));
+		nameGap_->setPageStep(10);
+		nameGap_->setValue(4);
 		nameGap_->setToolTip(QStringLiteral("絵と名前のあいだの広さです"));
-		addRow(QStringLiteral("絵との間隔"), nameGap_);
-		nameDx_ = new QSpinBox();
-		nameDx_->setRange(-3000, 3000);
-		nameDx_->setSuffix(QStringLiteral(" px"));
+		nameGapVal_ = new QLabel();
+		addSliderRow(QStringLiteral("絵との間隔"), nameGap_, nameGapVal_, QStringLiteral("px"));
+		nameDx_ = new QSlider(Qt::Horizontal);
+		nameDx_->setRange(-1000, 1000);
+		nameDx_->setPageStep(50);
 		nameDx_->setToolTip(QStringLiteral("絵の左上から右へのずれです。マイナスで左へ動きます"));
-		addRow(QStringLiteral("自由：横のずれ"), nameDx_);
-		nameDy_ = new QSpinBox();
-		nameDy_->setRange(-3000, 3000);
-		nameDy_->setSuffix(QStringLiteral(" px"));
+		nameDxVal_ = new QLabel();
+		addSliderRow(QStringLiteral("自由：横のずれ"), nameDx_, nameDxVal_, QStringLiteral("px"));
+		nameDy_ = new QSlider(Qt::Horizontal);
+		nameDy_->setRange(-1000, 1000);
+		nameDy_->setPageStep(50);
 		nameDy_->setToolTip(QStringLiteral("絵の左上から下へのずれです。マイナスで上へ動きます"));
-		addRow(QStringLiteral("自由：縦のずれ"), nameDy_);
+		nameDyVal_ = new QLabel();
+		addSliderRow(QStringLiteral("自由：縦のずれ"), nameDy_, nameDyVal_, QStringLiteral("px"));
 		d->addLayout(form);
 		d->addWidget(note(QStringLiteral("アイコンの大きさは、Discordのアイコンを使っている人だけに効きます。")));
 		auto *arrangeRow = new QHBoxLayout();
@@ -443,10 +491,15 @@ private:
 				return;
 			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData());
 		});
-		for (QComboBox *c : {nameMode_, nameSize_, nameAlign_})
+		for (QComboBox *c : {nameMode_, nameAlign_})
 			QObject::connect(c, &QComboBox::currentIndexChanged, this, [this](int) { onNameChanged(); });
-		for (QSpinBox *sp : {nameGap_, nameDx_, nameDy_})
-			QObject::connect(sp, &QSpinBox::valueChanged, this, [this](int) { onNameChanged(); });
+		QObject::connect(nameColor_, &QPushButton::clicked, this, [this]() { pickNameColor(nameColorVal_, QStringLiteral("名前の文字の色を選んでください")); });
+		QObject::connect(nameOutlineColor_, &QPushButton::clicked, this, [this]() { pickNameColor(nameOutlineColorVal_, QStringLiteral("ふちどりの色を選んでください")); });
+		QObject::connect(nameOutline_, &QSlider::valueChanged, this, [this](int) { onNameChanged(); });
+		QObject::connect(nameSize_, &QSlider::valueChanged, this, [this](int) { onNameChanged(); });
+		QObject::connect(nameGap_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) gapVal_ = v; onNameChanged(); });
+		QObject::connect(nameDx_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) dxVal_ = v; onNameChanged(); });
+		QObject::connect(nameDy_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) dyVal_ = v; onNameChanged(); });
 		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
 		QObject::connect(arrangeColumn_, &QPushButton::clicked, this, []() { dvo_arrange_column(); });
 		QObject::connect(bringInside_, &QPushButton::clicked, this, []() { dvo_bring_inside(); });
@@ -545,19 +598,48 @@ private:
 		dvo_set_display(e.constData(), intensity_->value());
 	}
 
+	// 色見本ボタンの見た目
+	void paintSwatch(QPushButton *b, const QString &color)
+	{
+		b->setStyleSheet(QStringLiteral("QPushButton { background-color: %1; border: 1px solid #888; }").arg(color));
+	}
+
+	void pickNameColor(QString &target, const QString &title)
+	{
+		const QColor c = QColorDialog::getColor(QColor(target), this, title);
+		if (!c.isValid())
+			return;
+		target = c.name(QColor::HexRgb).toUpper();
+		onNameChanged();
+	}
+
 	// 名前の設定。使わない項目は灰色にする
 	void onNameChanged()
 	{
 		const QString mode = nameMode_->currentData().toString();
+		const bool hasGap = mode == QStringLiteral("below") || mode == QStringLiteral("above");
+		const bool isFree = mode == QStringLiteral("free");
+		const bool hasName = mode != QStringLiteral("none");
+		paintSwatch(nameColor_, nameColorVal_);
+		paintSwatch(nameOutlineColor_, nameOutlineColorVal_);
+		nameColor_->setEnabled(hasName);
+		nameOutlineColor_->setEnabled(hasName);
+		nameOutline_->setEnabled(hasName);
+		nameOutlineVal_->setEnabled(hasName);
 		nameSize_->setEnabled(mode != QStringLiteral("none"));
-		nameAlign_->setEnabled(mode == QStringLiteral("below") || mode == QStringLiteral("above"));
-		nameGap_->setEnabled(mode == QStringLiteral("below") || mode == QStringLiteral("above"));
-		nameDx_->setEnabled(mode == QStringLiteral("free"));
-		nameDy_->setEnabled(mode == QStringLiteral("free"));
+		nameSizeVal_->setEnabled(mode != QStringLiteral("none"));
+		nameAlign_->setEnabled(hasGap);
+		nameGap_->setEnabled(hasGap);
+		nameGapVal_->setEnabled(hasGap);
+		nameDx_->setEnabled(isFree);
+		nameDxVal_->setEnabled(isFree);
+		nameDy_->setEnabled(isFree);
+		nameDyVal_->setEnabled(isFree);
 		if (syncing_)
 			return;
-		dvo_set_name(mode.toUtf8().constData(), nameSize_->currentData().toString().toUtf8().constData(),
-			     nameAlign_->currentData().toString().toUtf8().constData(), nameGap_->value(), nameDx_->value(), nameDy_->value());
+		dvo_set_name(mode.toUtf8().constData(), nameSize_->value(),
+			     nameAlign_->currentData().toString().toUtf8().constData(), gapVal_, dxVal_, dyVal_,
+			     nameColorVal_.toUtf8().constData(), nameOutlineColorVal_.toUtf8().constData(), nameOutline_->value());
 	}
 
 	// 保存してある設定を画面に写す（最初の1回だけ。あとは画面が正）
@@ -568,11 +650,17 @@ private:
 		intensity_->setValue(d["intensity"].toInt(5));
 		iconSize_->setCurrentIndex(qMax(0, iconSize_->findData(d["icon_size"].toString())));
 		nameMode_->setCurrentIndex(qMax(0, nameMode_->findData(d["name_mode"].toString())));
-		nameSize_->setCurrentIndex(qMax(0, nameSize_->findData(d["name_size"].toString())));
+		nameSize_->setValue(d["name_size"].toInt(15));
 		nameAlign_->setCurrentIndex(qMax(0, nameAlign_->findData(d["name_align"].toString())));
-		nameGap_->setValue(d["name_gap"].toInt(4));
-		nameDx_->setValue(d["name_dx"].toInt(0));
-		nameDy_->setValue(d["name_dy"].toInt(0));
+		nameColorVal_ = d["name_color"].toString(QStringLiteral("#FFFFFF"));
+		nameOutlineColorVal_ = d["name_outline_color"].toString(QStringLiteral("#000000"));
+		nameOutline_->setValue(d["name_outline"].toInt(3));
+		gapVal_ = d["name_gap"].toInt(4);
+		dxVal_ = d["name_dx"].toInt(0);
+		dyVal_ = d["name_dy"].toInt(0);
+		nameGap_->setValue(gapVal_);
+		nameDx_->setValue(dxVal_);
+		nameDy_->setValue(dyVal_);
 		syncing_ = false;
 		onNameChanged();
 	}
@@ -862,10 +950,10 @@ private:
 
 } // namespace
 
-// 名前を、白い文字＋黒い縁取りの RGBA（アルファ乗算済み）にする。OBS の画面スレッドから呼ばれる。
+// 名前を、指定色の文字＋縁取りの RGBA（アルファ乗算済み）にする。OBS の画面スレッドから呼ばれる。
 // 日本語・絵文字は Qt の文字の代わり選びに任せる。幅が max_w を超える時は「…」で省略する。
 // 返す領域は次の呼び出しまで有効。
-extern "C" const unsigned char *dvo_render_name(const char *utf8, int fontPx, int maxW, int *outW, int *outH)
+extern "C" const unsigned char *dvo_render_name(const char *utf8, int fontPx, int maxW, const char *color, const char *outlineColor, int outlinePx, int *outW, int *outH)
 {
 	static QByteArray buf;
 	QString text = QString::fromUtf8(utf8).simplified();
@@ -875,7 +963,13 @@ extern "C" const unsigned char *dvo_render_name(const char *utf8, int fontPx, in
 	f.setPixelSize(fontPx);
 	f.setBold(true);
 	const QFontMetrics fm(f);
-	const int outline = qMax(1, fontPx / 8);
+	const int outline = qBound(0, outlinePx, 10);
+	QColor fillColor(QString::fromUtf8(color));
+	if (!fillColor.isValid())
+		fillColor = Qt::white;
+	QColor edgeColor(QString::fromUtf8(outlineColor));
+	if (!edgeColor.isValid())
+		edgeColor = Qt::black;
 	const int pad = outline + 1;
 	text = fm.elidedText(text, Qt::ElideRight, qMax(8, maxW - 2 * pad));
 	const int tw = fm.horizontalAdvance(text);
@@ -889,9 +983,11 @@ extern "C" const unsigned char *dvo_render_name(const char *utf8, int fontPx, in
 		p.setFont(f);
 		QPainterPath path;
 		path.addText(pad, pad + fm.ascent(), f, text);
-		QPen pen(Qt::black, outline * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-		p.strokePath(path, pen);
-		p.setPen(Qt::white);
+		if (outline > 0) {
+			QPen pen(edgeColor, outline * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+			p.strokePath(path, pen);
+		}
+		p.setPen(fillColor);
 		p.drawText(pad, pad + fm.ascent(), text);
 	}
 	const QImage out = img.convertToFormat(QImage::Format_RGBA8888_Premultiplied);

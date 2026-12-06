@@ -168,12 +168,15 @@ struct NameKey {
     text: String,
     font_px: u32,
     max_w: u32,
+    color: String,
+    outline_color: String,
+    outline: u32,
 }
 
 unsafe extern "C" fn render_name_task(param: *mut c_void) {
     guard("render_name_task", || {
         let job = Box::from_raw(param as *mut NameJob);
-        if let Some((data, w, h)) = crate::dock::render_name(&job.key.text, job.key.font_px, job.key.max_w) {
+        if let Some((data, w, h)) = crate::dock::render_name(&job.key.text, job.key.font_px, job.key.max_w, &job.key.color, &job.key.outline_color, job.key.outline) {
             *lock(&job.pending) = Some((job.key.clone(), Rgba { width: w, height: h, data }));
         }
     });
@@ -393,7 +396,7 @@ unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
         let mut st = lock(&ms.state);
         st.name = live_name.unwrap_or_else(|| st.fallback_name.clone());
         let talking = lock(&plugin().talking).get(&st.user_id).copied().unwrap_or(false);
-        let display = lock(&plugin().config).display;
+        let display = lock(&plugin().config).display.clone();
         st.display = display;
         st.anim.set_talking(talking);
         st.anim.tick(seconds);
@@ -506,7 +509,7 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
 
 /// 名前の絵の作り直し（必要なら画面スレッドへ依頼）と、できた絵の取り込み。描画スレッドで呼ぶ
 unsafe fn update_name(ms: &MemberSource, st: &mut State) {
-    let d = st.display;
+    let d = st.display.clone();
     let want = d.name_mode != NameMode::None && !st.name.trim().is_empty() && st.size.0 > 0;
     if !want {
         if let Some(n) = st.name_tex.take() {
@@ -516,7 +519,7 @@ unsafe fn update_name(ms: &MemberSource, st: &mut State) {
         lock(&ms.name_pending).take();
         return;
     }
-    let key = NameKey { text: st.name.clone(), font_px: layout::name_font_px(st.size.0, d.name_size), max_w: layout::name_max_width(st.size.0, d.name_mode) };
+    let key = NameKey { text: st.name.clone(), font_px: layout::name_font_px(st.size.0, d.name_size), max_w: layout::name_max_width(st.size.0, d.name_mode), color: d.name_color.clone(), outline_color: d.name_outline_color.clone(), outline: d.name_outline.max(0) as u32 };
     // できた絵を取り込む（古い条件のものは捨てる）
     if let Some((k, img)) = lock(&ms.name_pending).take() {
         if Some(&k) == st.name_key.as_ref() {
@@ -539,7 +542,7 @@ unsafe fn update_name(ms: &MemberSource, st: &mut State) {
 /// 名前を絵の位置を基準に描く（ソースの大きさは変えず、はみ出す分はそのまま描く）
 unsafe fn draw_name(st: &State) {
     let Some(n) = st.name_tex.as_ref() else { return };
-    let d = st.display;
+    let d = st.display.clone();
     let Some((x, y)) = layout::name_origin(
         d.name_mode,
         d.name_align,

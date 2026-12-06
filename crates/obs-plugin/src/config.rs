@@ -136,31 +136,78 @@ impl NameMode {
     }
 }
 
-/// 名前の文字の大きさ（絵の幅に対する割合で決まる）
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum NameSize {
-    Small,
-    #[default]
-    Medium,
-    Large,
+/// 名前の文字の大きさ（絵の幅に対する割合、%）の範囲と既定
+pub const MIN_NAME_SIZE: i64 = 5;
+pub const MAX_NAME_SIZE: i64 = 40;
+pub const DEFAULT_NAME_SIZE: i64 = 15;
+
+/// 名前の文字の大きさ（%）を読む。数値は範囲に収める。
+/// 古い設定の「small・medium・large」は 10・15・22 に読み替え、知らない値は既定
+pub fn parse_name_size(v: &serde_json::Value) -> i64 {
+    match v {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f.round() as i64))
+            .map(|x| x.clamp(MIN_NAME_SIZE, MAX_NAME_SIZE))
+            .unwrap_or(DEFAULT_NAME_SIZE),
+        serde_json::Value::String(s) => match s.as_str() {
+            "small" => 10,
+            "medium" => 15,
+            "large" => 22,
+            _ => DEFAULT_NAME_SIZE,
+        },
+        _ => DEFAULT_NAME_SIZE,
+    }
 }
 
-impl NameSize {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            NameSize::Small => "small",
-            NameSize::Medium => "medium",
-            NameSize::Large => "large",
-        }
+fn lenient_name_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(parse_name_size(&v))
+}
+
+/// 名前の縁取りの太さ（px。0 で縁取りなし）の範囲と既定
+pub const MAX_NAME_OUTLINE: i64 = 10;
+pub const DEFAULT_NAME_OUTLINE: i64 = 3;
+pub const DEFAULT_NAME_COLOR: &str = "#FFFFFF";
+pub const DEFAULT_NAME_OUTLINE_COLOR: &str = "#000000";
+
+/// "#RRGGBB"（大文字小文字どちらでも）だけを受け付け、大文字にそろえて返す。不正なら None
+pub fn normalize_color(s: &str) -> Option<String> {
+    let t = s.trim();
+    let h = t.strip_prefix('#')?;
+    if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(format!("#{}", h.to_ascii_uppercase()))
+    } else {
+        None
     }
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "small" => NameSize::Small,
-            "large" => NameSize::Large,
-            _ => NameSize::Medium,
-        }
-    }
+}
+
+fn lenient_color<'de, D: serde::Deserializer<'de>>(d: D, default: &str) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_str().and_then(normalize_color).unwrap_or_else(|| default.to_string()))
+}
+fn lenient_name_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    lenient_color(d, DEFAULT_NAME_COLOR)
+}
+fn lenient_name_outline_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    lenient_color(d, DEFAULT_NAME_OUTLINE_COLOR)
+}
+fn lenient_name_outline<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_i64().map(|x| x.clamp(0, MAX_NAME_OUTLINE)).unwrap_or(DEFAULT_NAME_OUTLINE))
+}
+fn default_name_color() -> String {
+    DEFAULT_NAME_COLOR.to_string()
+}
+fn default_name_outline_color() -> String {
+    DEFAULT_NAME_OUTLINE_COLOR.to_string()
+}
+fn default_name_outline() -> i64 {
+    DEFAULT_NAME_OUTLINE
+}
+
+fn default_name_size() -> i64 {
+    DEFAULT_NAME_SIZE
 }
 
 /// 名前の左右の位置（絵の幅の中で）
@@ -271,7 +318,7 @@ impl Default for MemberConfig {
 }
 
 /// 表示の設定（全員共通。ドックで変える）
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DisplaySettings {
     /// 喋っている間のエフェクト（1つだけ）
     #[serde(default)]
@@ -285,8 +332,18 @@ pub struct DisplaySettings {
     /// 名前の表示（なし・絵の下・絵の上・自由）
     #[serde(default, deserialize_with = "lenient_enum")]
     pub name_mode: NameMode,
-    #[serde(default, deserialize_with = "lenient_enum")]
-    pub name_size: NameSize,
+    /// 名前の文字の大きさ（絵の幅に対する割合、%）
+    #[serde(default = "default_name_size", deserialize_with = "lenient_name_size")]
+    pub name_size: i64,
+    /// 名前の文字の色（"#RRGGBB"）
+    #[serde(default = "default_name_color", deserialize_with = "lenient_name_color")]
+    pub name_color: String,
+    /// 名前の縁取りの色（"#RRGGBB"）
+    #[serde(default = "default_name_outline_color", deserialize_with = "lenient_name_outline_color")]
+    pub name_outline_color: String,
+    /// 名前の縁取りの太さ（px。0 で縁取りなし）
+    #[serde(default = "default_name_outline", deserialize_with = "lenient_name_outline")]
+    pub name_outline: i64,
     #[serde(default, deserialize_with = "lenient_enum")]
     pub name_align: NameAlign,
     /// 絵との間隔（px。「絵の下」「絵の上」の時）
@@ -311,8 +368,11 @@ impl Default for DisplaySettings {
             intensity: DEFAULT_INTENSITY,
             icon_size: IconSize::default(),
             name_mode: NameMode::default(),
-            name_size: NameSize::default(),
+            name_size: DEFAULT_NAME_SIZE,
             name_align: NameAlign::default(),
+            name_color: DEFAULT_NAME_COLOR.to_string(),
+            name_outline_color: DEFAULT_NAME_OUTLINE_COLOR.to_string(),
+            name_outline: DEFAULT_NAME_OUTLINE,
             name_gap: DEFAULT_NAME_GAP,
             name_dx: 0,
             name_dy: 0,
@@ -403,7 +463,7 @@ mod tests {
 
         // 名前の設定：既定は「絵の下・中央・中」、保存して読み直せる、知らない値は既定
         assert_eq!(c2.display.name_mode, NameMode::Below);
-        assert_eq!(c2.display.name_size, NameSize::Medium);
+        assert_eq!(c2.display.name_size, 15);
         assert_eq!(c2.display.name_align, NameAlign::Center);
         let mut c5 = AppConfig::default();
         c5.display.name_mode = NameMode::Free;
@@ -412,8 +472,37 @@ mod tests {
         c5.display.name_align = NameAlign::Right;
         c5.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path), c5);
-        std::fs::write(&path, r#"{"display":{"name_mode":"zzz","name_size":5}}"#).unwrap();
+        std::fs::write(&path, r#"{"display":{"name_mode":"zzz","name_size":"zzz"}}"#).unwrap();
         assert_eq!(AppConfig::load(&path).display, DisplaySettings::default());
+
+        // 文字の大きさ：古い小・中・大は 10・15・22 に読み替え、数値は 5〜40 に収める
+        for (src, want) in [(r#""small""#, 10), (r#""medium""#, 15), (r#""large""#, 22), ("30", 30), ("1", 5), ("99", 40)] {
+            std::fs::write(&path, format!(r#"{{"display":{{"name_size":{src}}}}}"#)).unwrap();
+            assert_eq!(AppConfig::load(&path).display.name_size, want, "{src}");
+        }
+        // 色と縁取り：既定は白・黒・3px、保存して読み直せる、不正な値は既定、太さは 0〜10 に収める
+        let dd = DisplaySettings::default();
+        assert_eq!((dd.name_color.as_str(), dd.name_outline_color.as_str(), dd.name_outline), ("#FFFFFF", "#000000", 3));
+        std::fs::write(&path, r##"{"display":{"name_color":"#ff8800","name_outline_color":"red","name_outline":99}}"##).unwrap();
+        let l = AppConfig::load(&path).display;
+        assert_eq!((l.name_color.as_str(), l.name_outline_color.as_str(), l.name_outline), ("#FF8800", "#000000", 10));
+        std::fs::write(&path, r#"{"display":{"name_color":5,"name_outline":-4}}"#).unwrap();
+        assert_eq!(AppConfig::load(&path).display.name_outline, 0);
+        assert_eq!(AppConfig::load(&path).display.name_color, "#FFFFFF");
+        assert_eq!(normalize_color(" #0a1B2c "), Some("#0A1B2C".to_string()));
+        assert_eq!(normalize_color("#12345"), None);
+        assert_eq!(normalize_color("#GGGGGG"), None);
+        assert_eq!(normalize_color("123456"), None);
+        let mut c7 = AppConfig::default();
+        c7.display.name_color = "#123456".into();
+        c7.display.name_outline_color = "#ABCDEF".into();
+        c7.display.name_outline = 0;
+        c7.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path), c7);
+        let mut c6 = AppConfig::default();
+        c6.display.name_size = 33;
+        c6.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path).display.name_size, 33);
 
         // 壊れていたら空にして、元は残す
         std::fs::write(&path, "{壊れ").unwrap();

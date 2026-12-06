@@ -26,15 +26,9 @@ pub fn icon_px(s: crate::config::IconSize) -> Option<f32> {
     }
 }
 
-/// 名前の文字の高さ（px）の目安。絵の幅に対する割合（小・中・大）。最低 8px
-pub fn name_font_px(img_w: u32, size: crate::config::NameSize) -> u32 {
-    use crate::config::NameSize::*;
-    let r = match size {
-        Small => 0.10,
-        Medium => 0.15,
-        Large => 0.22,
-    };
-    ((img_w as f32 * r).round() as u32).max(8)
+/// 名前の文字の高さ（px）の目安。絵の幅に対する割合（%）。最低 8px
+pub fn name_font_px(img_w: u32, percent: i64) -> u32 {
+    ((img_w as f32 * percent as f32 / 100.0).round() as u32).max(8)
 }
 
 /// 名前の左上の位置（絵の左上を原点とした px）。`None`（表示しない）の時は None。
@@ -252,10 +246,10 @@ mod tests {
 
     #[test]
     fn name_font_and_width() {
-        use crate::config::{NameMode, NameSize};
-        assert_eq!(name_font_px(160, NameSize::Medium), 24);
-        assert!(name_font_px(160, NameSize::Large) > name_font_px(160, NameSize::Small));
-        assert_eq!(name_font_px(10, NameSize::Small), 8);
+        use crate::config::NameMode;
+        assert_eq!(name_font_px(160, 15), 24);
+        assert!(name_font_px(160, 22) > name_font_px(160, 10));
+        assert_eq!(name_font_px(10, 10), 8);
         assert_eq!(name_max_width(160, NameMode::Below), 160);
         assert_eq!(name_max_width(160, NameMode::Free), 320);
         assert_eq!(name_max_width(4, NameMode::Below), 16);
