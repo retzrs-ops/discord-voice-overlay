@@ -210,6 +210,7 @@ pub extern "C" fn obs_module_load() -> bool {
             ffi::obs_frontend_add_event_callback(manager::on_frontend_event, std::ptr::null_mut());
         }
         start_discord(p);
+        manager::start_poller();
         log_info(&format!("読み込みました（版 {}）", env!("CARGO_PKG_VERSION")));
         true
     })
@@ -227,6 +228,7 @@ pub extern "C" fn obs_module_unload() {
     guard("obs_module_unload", || {
         let p = plugin();
         p.alive.store(false, Ordering::SeqCst);
+        manager::stop_poller();
         unsafe { ffi::obs_frontend_remove_event_callback(manager::on_frontend_event, std::ptr::null_mut()) };
         // 捨てると接続スレッドの終わりを待つ
         let handle = lock(&p.discord).take();

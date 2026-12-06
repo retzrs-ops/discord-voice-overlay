@@ -9,11 +9,13 @@ use std::sync::Mutex;
 use std::ffi::{c_int, c_void};
 use std::ptr;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use discord_voice::{Member, VoiceEvent};
 
 use crate::config::{ImageMode, Transform};
 use crate::layout::{self, Rect};
+use crate::persist::{self, Debounce};
 use crate::ffi::{self, obs_scene_t, obs_sceneitem_t, obs_source_t, Vec2};
 use crate::plugin::{cstr_to_string, cstring, guard, lock, log_info, log_warn, plugin, Plugin};
 use crate::source::{self, get_str, SOURCE_ID};
@@ -73,13 +75,13 @@ pub unsafe extern "C" fn on_frontend_event(event: c_int, _param: *mut c_void) {
         match event {
             ffi::OBS_FRONTEND_EVENT_FINISHED_LOADING | ffi::OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED => {
                 // 前回から残っている参加者ソースを片づけてから、いまの参加者を並べ直す
-                clear_all(p);
+                clear_all(p, false);
                 lock(&p.manager).ready = true;
                 sync(p);
             }
             ffi::OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING | ffi::OBS_FRONTEND_EVENT_EXIT => {
                 lock(&p.manager).ready = false;
-                clear_all(p);
+                clear_all(p, true);
             }
             _ => {}
         }
@@ -107,6 +109,14 @@ struct Found {
 
 unsafe extern "C" fn collect_item(_scene: *mut obs_scene_t, item: *mut obs_sceneitem_t, param: *mut c_void) -> bool {
     let out = &mut *(param as *mut Vec<Found>);
+    // グループの中のソースも探す（obs_scene_enum_items はトップの項目しか返さない）
+    if ffi::obs_sceneitem_is_group(item) {
+        let inner = ffi::obs_sceneitem_group_get_scene(item);
+        if !inner.is_null() {
+            ffi::obs_scene_enum_items(inner, collect_item, param);
+        }
+        return true;
+    }
     let src = ffi::obs_sceneitem_get_source(item);
     if is_ours(src) {
         ffi::obs_sceneitem_addref(item);
@@ -129,26 +139,181 @@ unsafe extern "C" fn collect_in_scene(param: *mut c_void, scene_src: *mut obs_so
     true
 }
 
+/// 参加者ソースを入れるグループの名前
+const GROUP_NAME: &str = "ボイスオーバーレイ";
+
+fn group_name_n(i: u32) -> String {
+    if i == 1 { GROUP_NAME.to_string() } else { format!("{GROUP_NAME} ({i})") }
+}
+
+/// そのシーンにある参加者用グループの項目を探す（無ければ null）。参照は増えない
+unsafe fn find_group(scene: *mut obs_scene_t) -> *mut obs_sceneitem_t {
+    for i in 1..=20 {
+        let g = ffi::obs_scene_get_group(scene, cstring(&group_name_n(i)).as_ptr());
+        if !g.is_null() {
+            return g;
+        }
+    }
+    ptr::null_mut()
+}
+
+/// 参加者用グループを探し、無ければ作る。グループの中のシーンを返す
+unsafe fn ensure_group(scene: *mut obs_scene_t) -> *mut obs_scene_t {
+    let mut g = find_group(scene);
+    if g.is_null() {
+        // 同じ名前のソースがすでにあれば、番号をつけた名前にする
+        let mut name = group_name_n(1);
+        for i in 1..=20 {
+            name = group_name_n(i);
+            let s = ffi::obs_get_source_by_name(cstring(&name).as_ptr());
+            if s.is_null() {
+                break;
+            }
+            ffi::obs_source_release(s);
+        }
+        g = ffi::obs_scene_add_group(scene, cstring(&name).as_ptr());
+        if g.is_null() {
+            log_warn(&format!("グループ「{name}」を作れませんでした"));
+            return ptr::null_mut();
+        }
+        log_info(&format!("グループ「{name}」を作りました"));
+    }
+    ffi::obs_sceneitem_group_get_scene(g)
+}
+
+unsafe extern "C" fn count_item(_scene: *mut obs_scene_t, _item: *mut obs_sceneitem_t, param: *mut c_void) -> bool {
+    *(param as *mut usize) += 1;
+    true
+}
+
+/// 参加者用グループが空なら消す
+unsafe fn remove_group_if_empty(scene: *mut obs_scene_t) {
+    let g = find_group(scene);
+    if g.is_null() {
+        return;
+    }
+    let inner = ffi::obs_sceneitem_group_get_scene(g);
+    let mut n: usize = 0;
+    if !inner.is_null() {
+        ffi::obs_scene_enum_items(inner, count_item, &mut n as *mut _ as *mut c_void);
+    }
+    if n == 0 {
+        ffi::obs_sceneitem_remove(g);
+        log_info("空になったグループを消しました");
+    }
+}
+
 unsafe fn release_all(found: Vec<Found>) {
     for f in found {
         ffi::obs_sceneitem_release(f.item);
     }
 }
 
-unsafe fn remember_transform(p: &Plugin, f: &Found) {
+/// いまの項目の位置・拡大率を読む
+unsafe fn read_transform(item: *mut obs_sceneitem_t) -> Transform {
+    let mut pos = Vec2::default();
+    let mut scale = Vec2::default();
+    ffi::obs_sceneitem_get_pos(item, &mut pos);
+    ffi::obs_sceneitem_get_scale(item, &mut scale);
+    Transform { x: pos.x, y: pos.y, sx: scale.x, sy: scale.y }
+}
+
+/// 位置と拡大率を設定に覚える（保存まではしない）。
+/// `overwrite` が false なら、すでに保存値がある人は上書きしない（前回から残ったソースの値は古いことがあるため）。
+/// 絵の大きさがまだ 0 の読み込み途中や、不正な値も、保存値があれば上書きしない
+unsafe fn remember_transform(p: &Plugin, f: &Found, overwrite: bool) {
     if f.user_id.is_empty() {
         return;
     }
-    let mut pos = Vec2::default();
-    let mut scale = Vec2::default();
-    ffi::obs_sceneitem_get_pos(f.item, &mut pos);
-    ffi::obs_sceneitem_get_scale(f.item, &mut scale);
-    lock(&p.config).members.entry(f.user_id.clone()).or_default().transform =
-        Some(Transform { x: pos.x, y: pos.y, sx: scale.x, sy: scale.y });
+    let now = read_transform(f.item);
+    let src = ffi::obs_sceneitem_get_source(f.item);
+    let loading = src.is_null() || ffi::obs_source_get_width(src) == 0 || ffi::obs_source_get_height(src) == 0;
+    let mut c = lock(&p.config);
+    let e = c.members.entry(f.user_id.clone()).or_default();
+    if e.transform.is_some() && (!overwrite || loading) {
+        return;
+    }
+    if persist::is_valid(&now) {
+        e.transform = Some(now);
+    }
+}
+
+/// 参加者ソースを調べる間隔と、動きが止まってから保存するまでの待ち
+const POLL_INTERVAL_MS: u64 = 1000;
+const SAVE_QUIET: Duration = Duration::from_millis(1000);
+
+static DEBOUNCE: Mutex<Debounce> = Mutex::new(Debounce { last_change: None });
+
+/// 約1秒ごとに画面スレッドで呼ばれる。動かした位置・大きさを設定に反映し、動きが止まったら1回だけ保存する
+pub unsafe extern "C" fn poll_transforms(_param: *mut c_void) {
+    guard("poll_transforms", || {
+        let p = plugin();
+        if !p.alive.load(Ordering::SeqCst) || !lock(&p.manager).ready {
+            return;
+        }
+        let mut found: Vec<Found> = Vec::new();
+        ffi::obs_enum_scenes(collect_in_scene, &mut found as *mut _ as *mut c_void);
+        let mut any = false;
+        {
+            let mut c = lock(&p.config);
+            for f in &found {
+                if f.user_id.is_empty() {
+                    continue;
+                }
+                let src = ffi::obs_sceneitem_get_source(f.item);
+                if src.is_null() || ffi::obs_source_get_width(src) == 0 {
+                    continue;
+                }
+                let now = read_transform(f.item);
+                if !persist::is_valid(&now) {
+                    continue;
+                }
+                let e = c.members.entry(f.user_id.clone()).or_default();
+                if persist::differs(e.transform.as_ref(), &now) {
+                    e.transform = Some(now);
+                    any = true;
+                }
+            }
+        }
+        release_all(found);
+        let mut d = lock(&DEBOUNCE);
+        let t = Instant::now();
+        if any {
+            d.changed(t);
+        } else if d.take_due(t, SAVE_QUIET) {
+            drop(d);
+            p.save_config();
+        }
+    });
+}
+
+/// 調べる用の裏スレッド（約1秒ごとに画面スレッドへ仕事を頼むだけ）。OBSを閉じる時に止めて待つ
+static POLLER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+pub fn start_poller() {
+    let h = std::thread::spawn(|| {
+        let mut waited = 0;
+        while plugin().alive.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += 100;
+            if waited >= POLL_INTERVAL_MS {
+                waited = 0;
+                unsafe { ffi::obs_queue_task(ffi::OBS_TASK_UI, poll_transforms, ptr::null_mut(), false) };
+            }
+        }
+    });
+    *lock(&POLLER) = Some(h);
+}
+
+pub fn stop_poller() {
+    if let Some(h) = lock(&POLLER).take() {
+        let _ = h.join();
+    }
 }
 
 /// すべてのシーンから参加者ソースを消す（位置は覚えておく）
-unsafe fn clear_all(p: &Plugin) {
+/// `overwrite` が false の時は、保存値がある人の位置を上書きしない（起動時に前回のソースを片づける場合）
+unsafe fn clear_all(p: &Plugin, overwrite: bool) {
     let mut found = Vec::new();
     ffi::obs_enum_scenes(collect_in_scene, &mut found as *mut _ as *mut c_void);
     lock(&CHECKED).clear();
@@ -156,7 +321,7 @@ unsafe fn clear_all(p: &Plugin) {
         return;
     }
     for f in &found {
-        remember_transform(p, f);
+        remember_transform(p, f, overwrite);
         ffi::obs_sceneitem_remove(f.item);
     }
     log_info(&format!("参加者ソースを {} 個片づけました", found.len()));
@@ -193,7 +358,19 @@ pub unsafe fn change_scene(name: &str) {
     if lock(&p.config).target_scene.as_deref() == Some(name) {
         return;
     }
-    clear_all(p);
+    clear_all(p, true);
+    // 前のシーンのグループが空なら消す
+    let old = lock(&p.config).target_scene.clone();
+    if let Some(old) = old {
+        let s = ffi::obs_get_source_by_name(cstring(&old).as_ptr());
+        if !s.is_null() {
+            let sc = ffi::obs_scene_from_source(s);
+            if !sc.is_null() {
+                remove_group_if_empty(sc);
+            }
+            ffi::obs_source_release(s);
+        }
+    }
     lock(&p.config).target_scene = Some(name.to_string());
     p.save_config();
     log_info(&format!("参加者はシーン「{name}」に並べます"));
@@ -245,7 +422,7 @@ unsafe fn sync(p: &Plugin) {
         let wanted = members.iter().any(|m| m.user_id == f.user_id);
         // いない人と、同じ人の2つ目以降は消す
         if !wanted || !shown.insert(f.user_id.clone()) {
-            remember_transform(p, f);
+            remember_transform(p, f, true);
             ffi::obs_sceneitem_remove(f.item);
             changed = true;
         }
@@ -300,7 +477,8 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
         log_warn(&format!("「{name}」を作れませんでした"));
         return;
     }
-    let item = ffi::obs_scene_add(scene, src);
+    let group_scene = ensure_group(scene);
+    let item = if group_scene.is_null() { ptr::null_mut() } else { ffi::obs_scene_add(group_scene, src) };
     ffi::obs_source_release(src);
     if item.is_null() {
         log_warn(&format!("「{name}」をシーンに置けませんでした"));

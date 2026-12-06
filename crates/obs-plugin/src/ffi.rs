@@ -168,6 +168,10 @@ extern "C" {
         param: *mut c_void,
     );
     pub fn obs_scene_add(scene: *mut obs_scene_t, source: *mut obs_source_t) -> *mut obs_sceneitem_t;
+    pub fn obs_scene_add_group(scene: *mut obs_scene_t, name: *const c_char) -> *mut obs_sceneitem_t;
+    pub fn obs_scene_get_group(scene: *mut obs_scene_t, name: *const c_char) -> *mut obs_sceneitem_t;
+    pub fn obs_sceneitem_is_group(item: *mut obs_sceneitem_t) -> bool;
+    pub fn obs_sceneitem_group_get_scene(group: *const obs_sceneitem_t) -> *mut obs_scene_t;
     pub fn obs_sceneitem_addref(item: *mut obs_sceneitem_t);
     pub fn obs_sceneitem_release(item: *mut obs_sceneitem_t);
     pub fn obs_sceneitem_remove(item: *mut obs_sceneitem_t);

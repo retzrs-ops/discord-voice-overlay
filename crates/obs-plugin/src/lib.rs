@@ -11,6 +11,7 @@ pub mod config;
 pub mod images;
 pub mod layout;
 pub mod outline;
+pub mod persist;
 
 #[cfg(not(test))]
 mod dock;
