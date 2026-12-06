@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use discord_voice::{CredentialStore, Credentials};
 use serde_json::json;
 
-use crate::config::{DisplaySettings, Effect, IconSize, ImageMode, MAX_INTENSITY, MIN_INTENSITY};
+use crate::config::{DisplaySettings, Effect, IconSize, ImageMode, NameAlign, NameMode, NameSize, MAX_INTENSITY, MAX_NAME_GAP, MAX_NAME_OFFSET, MIN_INTENSITY};
 use crate::ffi;
 use crate::images::{self, Rgba};
 use crate::manager;
@@ -22,6 +22,27 @@ use crate::plugin::{cstr_to_string, guard, lock, log_info, log_warn, plugin, sta
 extern "C" {
     /// C++ 側。QWidget* を返す
     fn dvo_dock_create() -> *mut c_void;
+    /// C++ 側。名前を縁取りつきの RGBA（アルファ乗算済み）にする。返す領域は次の呼び出しまで有効
+    fn dvo_render_name(utf8: *const c_char, font_px: c_int, max_w: c_int, w: *mut c_int, h: *mut c_int) -> *const u8;
+}
+
+/// 名前を絵（RGBA・アルファ乗算済み）にする。画面スレッドから呼ぶこと。作れなければ None
+pub fn render_name(text: &str, font_px: u32, max_w: u32) -> Option<(Vec<u8>, u32, u32)> {
+    #[cfg(dvo_dock)]
+    unsafe {
+        let c = CString::new(text.replace('\0', "")).ok()?;
+        let (mut w, mut h): (c_int, c_int) = (0, 0);
+        let p = dvo_render_name(c.as_ptr(), font_px as c_int, max_w as c_int, &mut w, &mut h);
+        if p.is_null() || w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((std::slice::from_raw_parts(p, (w as usize) * (h as usize) * 4).to_vec(), w as u32, h as u32))
+    }
+    #[cfg(not(dvo_dock))]
+    {
+        let _ = (text, font_px, max_w);
+        None
+    }
 }
 
 const DOCK_ID: &CStr = c"discord-voice-overlay-dock";
@@ -129,6 +150,12 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
                 "effect": d.effect.as_str(),
                 "intensity": d.intensity,
                 "icon_size": d.icon_size.as_str(),
+                "name_mode": d.name_mode.as_str(),
+                "name_size": d.name_size.as_str(),
+                "name_align": d.name_align.as_str(),
+                "name_gap": d.name_gap,
+                "name_dx": d.name_dx,
+                "name_dy": d.name_dy,
             },
         });
         keep(&SNAPSHOT, &v.to_string())
@@ -247,6 +274,24 @@ pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int
                 intensity: i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY),
                 ..c.display
             };
+        }
+        p.save_config();
+    });
+}
+
+/// 名前の表示の設定（全員共通）を変えて保存する。すでに並んでいるソースにも、次の描画から効く
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_name(mode: *const c_char, size: *const c_char, align: *const c_char, gap: c_int, dx: c_int, dy: c_int) {
+    guard("dvo_set_name", || {
+        let p = plugin();
+        {
+            let mut c = lock(&p.config);
+            c.display.name_mode = NameMode::parse(&cstr_to_string(mode));
+            c.display.name_size = NameSize::parse(&cstr_to_string(size));
+            c.display.name_align = NameAlign::parse(&cstr_to_string(align));
+            c.display.name_gap = i64::from(gap).clamp(0, MAX_NAME_GAP);
+            c.display.name_dx = i64::from(dx).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
+            c.display.name_dy = i64::from(dy).clamp(-MAX_NAME_OFFSET, MAX_NAME_OFFSET);
         }
         p.save_config();
     });

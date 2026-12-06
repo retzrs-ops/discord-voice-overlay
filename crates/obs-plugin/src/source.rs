@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::anim::{Animator, Frame};
-use crate::config::{intensity_scale, DisplaySettings, Effect, ImageMode};
+use crate::config::{intensity_scale, DisplaySettings, Effect, ImageMode, NameMode};
 use crate::ffi::{self, gs_effect_t, gs_texture_t, obs_data_t, obs_properties_t, obs_source_t};
 use crate::images::{self, Rgba};
+use crate::layout;
 use crate::outline::{self, DistField, PAD};
 use crate::plugin::{cstr_to_string, guard, lock, log_warn, plugin};
 
@@ -148,6 +149,36 @@ struct Tex {
     h: u32,
 }
 
+/// 名前の絵（余白と縁取りを含む。アルファ乗算済み RGBA）
+struct NameTex {
+    ptr: *mut gs_texture_t,
+    w: u32,
+    h: u32,
+}
+
+/// 名前の絵を作る依頼の中身（画面スレッドで文字を絵にして pending に入れる）
+struct NameJob {
+    key: NameKey,
+    pending: Arc<Mutex<Option<(NameKey, Rgba)>>>,
+}
+
+/// 名前の絵を作り直す条件（文字・文字の大きさ・最大の幅）
+#[derive(Clone, PartialEq, Debug)]
+struct NameKey {
+    text: String,
+    font_px: u32,
+    max_w: u32,
+}
+
+unsafe extern "C" fn render_name_task(param: *mut c_void) {
+    guard("render_name_task", || {
+        let job = Box::from_raw(param as *mut NameJob);
+        if let Some((data, w, h)) = crate::dock::render_name(&job.key.text, job.key.font_px, job.key.max_w) {
+            *lock(&job.pending) = Some((job.key.clone(), Rgba { width: w, height: h, data }));
+        }
+    });
+}
+
 type Loaded = [Option<(Rgba, DistField)>; 2];
 
 struct State {
@@ -159,10 +190,18 @@ struct State {
     /// 0: 黙っている時 1: 喋っている時
     tex: [Option<Tex>; 2],
     size: (u32, u32),
+    /// 設定に入っていた表示名（参加者の一覧に見つからない時の予備）
+    fallback_name: String,
+    /// いまの表示名（video_tick で参加者の一覧から読み直す）
+    name: String,
+    name_tex: Option<NameTex>,
+    /// 作る依頼を出した（または作れた）名前の絵の条件
+    name_key: Option<NameKey>,
 }
 
 struct MemberSource {
     state: Mutex<State>,
+    name_pending: Arc<Mutex<Option<(NameKey, Rgba)>>>,
     pending: Arc<Mutex<Option<Loaded>>>,
     generation: Arc<AtomicU64>,
 }
@@ -229,6 +268,7 @@ impl MemberSource {
         let reload = {
             let mut st = lock(&self.state);
             st.user_id = user_id.clone();
+            st.fallback_name = get_str(settings, K_DISPLAY_NAME);
             if st.spec.as_ref() != Some(&spec) {
                 st.spec = Some(spec.clone());
                 true
@@ -259,7 +299,12 @@ unsafe extern "C" fn create(settings: *mut obs_data_t, _source: *mut obs_source_
                 spec: None,
                 tex: [None, None],
                 size: (0, 0),
+                fallback_name: String::new(),
+                name: String::new(),
+                name_tex: None,
+                name_key: None,
             }),
+            name_pending: Arc::new(Mutex::new(None)),
             pending: Arc::new(Mutex::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
         });
@@ -274,10 +319,14 @@ unsafe extern "C" fn destroy(data: *mut c_void) {
         let ms = Box::from_raw(data as *mut MemberSource);
         ms.generation.fetch_add(1, Ordering::SeqCst); // 読み込み途中のものを捨てる
         let texes: Vec<Tex> = lock(&ms.state).tex.iter_mut().filter_map(Option::take).collect();
-        if !texes.is_empty() {
+        let name_tex = lock(&ms.state).name_tex.take();
+        if !texes.is_empty() || name_tex.is_some() {
             ffi::obs_enter_graphics();
             for t in &texes {
                 destroy_tex(t);
+            }
+            if let Some(n) = &name_tex {
+                ffi::gs_texture_destroy(n.ptr);
             }
             ffi::obs_leave_graphics();
         }
@@ -338,7 +387,11 @@ unsafe extern "C" fn update(data: *mut c_void, settings: *mut obs_data_t) {
 unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
     guard("video_tick", || {
         let ms = self_ref(data);
+        let uid = lock(&ms.state).user_id.clone();
+        // 表示名は参加者の一覧から読む（Discord側で名前が変わるとここに出る）
+        let live_name = lock(&plugin().manager).members.iter().find(|m| m.user_id == uid).map(|m| m.display_name.clone());
         let mut st = lock(&ms.state);
+        st.name = live_name.unwrap_or_else(|| st.fallback_name.clone());
         let talking = lock(&plugin().talking).get(&st.user_id).copied().unwrap_or(false);
         let display = lock(&plugin().config).display;
         st.display = display;
@@ -376,6 +429,8 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
                 ffi::obs_queue_task(ffi::OBS_TASK_UI, crate::manager::check_layout, std::ptr::null_mut(), false);
             }
         }
+
+        update_name(ms, &mut st);
 
         let pick = |i: usize| st.tex[i].as_ref();
         let tex = match st.anim.frame() {
@@ -444,7 +499,78 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
         ffi::gs_blend_state_pop();
         ffi::gs_enable_framebuffer_srgb(previous);
         ffi::gs_matrix_pop();
+        // 名前は動き・縁取り・光るの影響を受けないよう、最後に別に描く
+        draw_name(&st);
     });
+}
+
+/// 名前の絵の作り直し（必要なら画面スレッドへ依頼）と、できた絵の取り込み。描画スレッドで呼ぶ
+unsafe fn update_name(ms: &MemberSource, st: &mut State) {
+    let d = st.display;
+    let want = d.name_mode != NameMode::None && !st.name.trim().is_empty() && st.size.0 > 0;
+    if !want {
+        if let Some(n) = st.name_tex.take() {
+            ffi::gs_texture_destroy(n.ptr);
+        }
+        st.name_key = None;
+        lock(&ms.name_pending).take();
+        return;
+    }
+    let key = NameKey { text: st.name.clone(), font_px: layout::name_font_px(st.size.0, d.name_size), max_w: layout::name_max_width(st.size.0, d.name_mode) };
+    // できた絵を取り込む（古い条件のものは捨てる）
+    if let Some((k, img)) = lock(&ms.name_pending).take() {
+        if Some(&k) == st.name_key.as_ref() {
+            let ptr = img.data.as_ptr();
+            let t = ffi::gs_texture_create(img.width, img.height, ffi::GS_RGBA, 1, &ptr, 0);
+            if !t.is_null() {
+                if let Some(old) = st.name_tex.replace(NameTex { ptr: t, w: img.width, h: img.height }) {
+                    ffi::gs_texture_destroy(old.ptr);
+                }
+            }
+        }
+    }
+    if st.name_key.as_ref() != Some(&key) {
+        st.name_key = Some(key.clone());
+        let job = Box::new(NameJob { key, pending: ms.name_pending.clone() });
+        ffi::obs_queue_task(ffi::OBS_TASK_UI, render_name_task, Box::into_raw(job) as *mut c_void, false);
+    }
+}
+
+/// 名前を絵の位置を基準に描く（ソースの大きさは変えず、はみ出す分はそのまま描く）
+unsafe fn draw_name(st: &State) {
+    let Some(n) = st.name_tex.as_ref() else { return };
+    let d = st.display;
+    let Some((x, y)) = layout::name_origin(
+        d.name_mode,
+        d.name_align,
+        st.size.0 as f32,
+        st.size.1 as f32,
+        n.w as f32,
+        n.h as f32,
+        d.name_gap as f32,
+        d.name_dx as f32,
+        d.name_dy as f32,
+    ) else {
+        return;
+    };
+    let base = ffi::obs_get_base_effect(ffi::OBS_EFFECT_DEFAULT);
+    if base.is_null() {
+        return;
+    }
+    let previous = ffi::gs_framebuffer_srgb_enabled();
+    ffi::gs_enable_framebuffer_srgb(true);
+    ffi::gs_blend_state_push();
+    ffi::gs_blend_function(ffi::GS_BLEND_ONE, ffi::GS_BLEND_INVSRCALPHA);
+    ffi::gs_matrix_push();
+    ffi::gs_matrix_translate3f(x.round(), y.round(), 0.0);
+    let param = ffi::gs_effect_get_param_by_name(base, c"image".as_ptr());
+    ffi::gs_effect_set_texture_srgb(param, n.ptr);
+    while ffi::gs_effect_loop(base, c"Draw".as_ptr()) {
+        ffi::gs_draw_sprite(n.ptr, 0, n.w, n.h);
+    }
+    ffi::gs_matrix_pop();
+    ffi::gs_blend_state_pop();
+    ffi::gs_enable_framebuffer_srgb(previous);
 }
 
 pub unsafe fn register() {

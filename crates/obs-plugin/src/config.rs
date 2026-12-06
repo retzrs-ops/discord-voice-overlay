@@ -103,6 +103,106 @@ impl IconSize {
     }
 }
 
+/// 名前の表示位置（全員共通）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NameMode {
+    None,
+    /// 絵の下
+    #[default]
+    Below,
+    /// 絵の上
+    Above,
+    /// 自由（絵の左上からのずれで決める）
+    Free,
+}
+
+impl NameMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameMode::None => "none",
+            NameMode::Below => "below",
+            NameMode::Above => "above",
+            NameMode::Free => "free",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "none" => NameMode::None,
+            "above" => NameMode::Above,
+            "free" => NameMode::Free,
+            _ => NameMode::Below,
+        }
+    }
+}
+
+/// 名前の文字の大きさ（絵の幅に対する割合で決まる）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NameSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl NameSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameSize::Small => "small",
+            NameSize::Medium => "medium",
+            NameSize::Large => "large",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "small" => NameSize::Small,
+            "large" => NameSize::Large,
+            _ => NameSize::Medium,
+        }
+    }
+}
+
+/// 名前の左右の位置（絵の幅の中で）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum NameAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl NameAlign {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NameAlign::Left => "left",
+            NameAlign::Center => "center",
+            NameAlign::Right => "right",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "left" => NameAlign::Left,
+            "right" => NameAlign::Right,
+            _ => NameAlign::Center,
+        }
+    }
+}
+
+pub const MAX_NAME_GAP: i64 = 200;
+pub const MAX_NAME_OFFSET: i64 = 3000;
+pub const DEFAULT_NAME_GAP: i64 = 4;
+
+fn lenient_enum<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
+fn default_name_gap() -> i64 {
+    DEFAULT_NAME_GAP
+}
+
 pub const MIN_INTENSITY: i64 = 1;
 pub const MAX_INTENSITY: i64 = 10;
 pub const DEFAULT_INTENSITY: i64 = 5;
@@ -182,6 +282,21 @@ pub struct DisplaySettings {
     /// Discordアイコンの大きさ（大・中・小・そのまま）。知らない値は「そのまま」
     #[serde(default, deserialize_with = "lenient_icon_size")]
     pub icon_size: IconSize,
+    /// 名前の表示（なし・絵の下・絵の上・自由）
+    #[serde(default, deserialize_with = "lenient_enum")]
+    pub name_mode: NameMode,
+    #[serde(default, deserialize_with = "lenient_enum")]
+    pub name_size: NameSize,
+    #[serde(default, deserialize_with = "lenient_enum")]
+    pub name_align: NameAlign,
+    /// 絵との間隔（px。「絵の下」「絵の上」の時）
+    #[serde(default = "default_name_gap")]
+    pub name_gap: i64,
+    /// 「自由」の時の、絵の左上から名前の左上までのずれ（px。負も可）
+    #[serde(default)]
+    pub name_dx: i64,
+    #[serde(default)]
+    pub name_dy: i64,
 }
 
 fn lenient_icon_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IconSize, D::Error> {
@@ -191,7 +306,17 @@ fn lenient_icon_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IconSize,
 
 impl Default for DisplaySettings {
     fn default() -> Self {
-        Self { effect: Effect::default(), intensity: DEFAULT_INTENSITY, icon_size: IconSize::default() }
+        Self {
+            effect: Effect::default(),
+            intensity: DEFAULT_INTENSITY,
+            icon_size: IconSize::default(),
+            name_mode: NameMode::default(),
+            name_size: NameSize::default(),
+            name_align: NameAlign::default(),
+            name_gap: DEFAULT_NAME_GAP,
+            name_dx: 0,
+            name_dy: 0,
+        }
     }
 }
 
@@ -275,6 +400,20 @@ mod tests {
         std::fs::write(&path, r#"{"display":{"icon_size":"huge"}}"#).unwrap();
         assert_eq!(AppConfig::load(&path).display.icon_size, IconSize::Keep);
         assert_eq!(IconSize::parse(IconSize::Small.as_str()), IconSize::Small);
+
+        // 名前の設定：既定は「絵の下・中央・中」、保存して読み直せる、知らない値は既定
+        assert_eq!(c2.display.name_mode, NameMode::Below);
+        assert_eq!(c2.display.name_size, NameSize::Medium);
+        assert_eq!(c2.display.name_align, NameAlign::Center);
+        let mut c5 = AppConfig::default();
+        c5.display.name_mode = NameMode::Free;
+        c5.display.name_dx = -30;
+        c5.display.name_dy = 12;
+        c5.display.name_align = NameAlign::Right;
+        c5.save(&path).unwrap();
+        assert_eq!(AppConfig::load(&path), c5);
+        std::fs::write(&path, r#"{"display":{"name_mode":"zzz","name_size":5}}"#).unwrap();
+        assert_eq!(AppConfig::load(&path).display, DisplaySettings::default());
 
         // 壊れていたら空にして、元は残す
         std::fs::write(&path, "{壊れ").unwrap();

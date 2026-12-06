@@ -13,6 +13,8 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QFileDialog>
+#include <QFont>
+#include <QFontMetrics>
 #include <QFileInfo>
 #include <QGroupBox>
 #include <QSlider>
@@ -38,6 +40,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -50,6 +53,7 @@ void dvo_set_scene(const char *name);
 void dvo_log_info(const char *msg);
 void dvo_set_display(const char *effect, int intensity);
 void dvo_set_icon_size(const char *size);
+void dvo_set_name(const char *mode, const char *size, const char *align, int gap, int dx, int dy);
 void dvo_arrange();
 void dvo_arrange_column();
 void dvo_bring_inside();
@@ -125,6 +129,12 @@ private:
 	QComboBox *effect_ = nullptr;
 	QSlider *intensity_ = nullptr;
 	QComboBox *iconSize_ = nullptr;
+	QComboBox *nameMode_ = nullptr;
+	QComboBox *nameSize_ = nullptr;
+	QComboBox *nameAlign_ = nullptr;
+	QSpinBox *nameGap_ = nullptr;
+	QSpinBox *nameDx_ = nullptr;
+	QSpinBox *nameDy_ = nullptr;
 	QPushButton *arrange_ = nullptr;
 	QPushButton *arrangeColumn_ = nullptr;
 	QPushButton *bringInside_ = nullptr;
@@ -302,6 +312,39 @@ private:
 		iconSize_->setCurrentIndex(3);
 		iconSize_->setToolTip(QStringLiteral("Discordのアイコンの人だけ、大きさがそろいます。画像ファイルの人は変わりません"));
 		addRow(QStringLiteral("アイコンの大きさ"), iconSize_);
+		nameMode_ = new QComboBox();
+		nameMode_->addItem(QStringLiteral("なし"), QStringLiteral("none"));
+		nameMode_->addItem(QStringLiteral("絵の下"), QStringLiteral("below"));
+		nameMode_->addItem(QStringLiteral("絵の上"), QStringLiteral("above"));
+		nameMode_->addItem(QStringLiteral("自由"), QStringLiteral("free"));
+		nameMode_->setToolTip(QStringLiteral("Discordの名前を、絵といっしょに表示します"));
+		addRow(QStringLiteral("名前の表示"), nameMode_);
+		nameSize_ = new QComboBox();
+		nameSize_->addItem(QStringLiteral("大"), QStringLiteral("large"));
+		nameSize_->addItem(QStringLiteral("中"), QStringLiteral("medium"));
+		nameSize_->addItem(QStringLiteral("小"), QStringLiteral("small"));
+		nameSize_->setToolTip(QStringLiteral("絵の幅に合わせた大きさになります"));
+		addRow(QStringLiteral("名前の文字の大きさ"), nameSize_);
+		nameAlign_ = new QComboBox();
+		nameAlign_->addItem(QStringLiteral("左そろえ"), QStringLiteral("left"));
+		nameAlign_->addItem(QStringLiteral("中央"), QStringLiteral("center"));
+		nameAlign_->addItem(QStringLiteral("右そろえ"), QStringLiteral("right"));
+		addRow(QStringLiteral("名前の左右の位置"), nameAlign_);
+		nameGap_ = new QSpinBox();
+		nameGap_->setRange(0, 200);
+		nameGap_->setSuffix(QStringLiteral(" px"));
+		nameGap_->setToolTip(QStringLiteral("絵と名前のあいだの広さです"));
+		addRow(QStringLiteral("絵との間隔"), nameGap_);
+		nameDx_ = new QSpinBox();
+		nameDx_->setRange(-3000, 3000);
+		nameDx_->setSuffix(QStringLiteral(" px"));
+		nameDx_->setToolTip(QStringLiteral("絵の左上から右へのずれです。マイナスで左へ動きます"));
+		addRow(QStringLiteral("自由：横のずれ"), nameDx_);
+		nameDy_ = new QSpinBox();
+		nameDy_->setRange(-3000, 3000);
+		nameDy_->setSuffix(QStringLiteral(" px"));
+		nameDy_->setToolTip(QStringLiteral("絵の左上から下へのずれです。マイナスで上へ動きます"));
+		addRow(QStringLiteral("自由：縦のずれ"), nameDy_);
 		d->addLayout(form);
 		d->addWidget(note(QStringLiteral("アイコンの大きさは、Discordのアイコンを使っている人だけに効きます。")));
 		auto *arrangeRow = new QHBoxLayout();
@@ -400,6 +443,10 @@ private:
 				return;
 			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData());
 		});
+		for (QComboBox *c : {nameMode_, nameSize_, nameAlign_})
+			QObject::connect(c, &QComboBox::currentIndexChanged, this, [this](int) { onNameChanged(); });
+		for (QSpinBox *sp : {nameGap_, nameDx_, nameDy_})
+			QObject::connect(sp, &QSpinBox::valueChanged, this, [this](int) { onNameChanged(); });
 		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
 		QObject::connect(arrangeColumn_, &QPushButton::clicked, this, []() { dvo_arrange_column(); });
 		QObject::connect(bringInside_, &QPushButton::clicked, this, []() { dvo_bring_inside(); });
@@ -498,6 +545,21 @@ private:
 		dvo_set_display(e.constData(), intensity_->value());
 	}
 
+	// 名前の設定。使わない項目は灰色にする
+	void onNameChanged()
+	{
+		const QString mode = nameMode_->currentData().toString();
+		nameSize_->setEnabled(mode != QStringLiteral("none"));
+		nameAlign_->setEnabled(mode == QStringLiteral("below") || mode == QStringLiteral("above"));
+		nameGap_->setEnabled(mode == QStringLiteral("below") || mode == QStringLiteral("above"));
+		nameDx_->setEnabled(mode == QStringLiteral("free"));
+		nameDy_->setEnabled(mode == QStringLiteral("free"));
+		if (syncing_)
+			return;
+		dvo_set_name(mode.toUtf8().constData(), nameSize_->currentData().toString().toUtf8().constData(),
+			     nameAlign_->currentData().toString().toUtf8().constData(), nameGap_->value(), nameDx_->value(), nameDy_->value());
+	}
+
 	// 保存してある設定を画面に写す（最初の1回だけ。あとは画面が正）
 	void loadDisplay(const QJsonObject &d)
 	{
@@ -505,7 +567,14 @@ private:
 		effect_->setCurrentIndex(qMax(0, effect_->findData(d["effect"].toString())));
 		intensity_->setValue(d["intensity"].toInt(5));
 		iconSize_->setCurrentIndex(qMax(0, iconSize_->findData(d["icon_size"].toString())));
+		nameMode_->setCurrentIndex(qMax(0, nameMode_->findData(d["name_mode"].toString())));
+		nameSize_->setCurrentIndex(qMax(0, nameSize_->findData(d["name_size"].toString())));
+		nameAlign_->setCurrentIndex(qMax(0, nameAlign_->findData(d["name_align"].toString())));
+		nameGap_->setValue(d["name_gap"].toInt(4));
+		nameDx_->setValue(d["name_dx"].toInt(0));
+		nameDy_->setValue(d["name_dy"].toInt(0));
 		syncing_ = false;
+		onNameChanged();
 	}
 
 	// 絵の枠の中身を、選んだ人の保存値で埋める
@@ -792,6 +861,48 @@ private:
 };
 
 } // namespace
+
+// 名前を、白い文字＋黒い縁取りの RGBA（アルファ乗算済み）にする。OBS の画面スレッドから呼ばれる。
+// 日本語・絵文字は Qt の文字の代わり選びに任せる。幅が max_w を超える時は「…」で省略する。
+// 返す領域は次の呼び出しまで有効。
+extern "C" const unsigned char *dvo_render_name(const char *utf8, int fontPx, int maxW, int *outW, int *outH)
+{
+	static QByteArray buf;
+	QString text = QString::fromUtf8(utf8).simplified();
+	if (text.isEmpty() || fontPx < 1)
+		return nullptr;
+	QFont f = QApplication::font();
+	f.setPixelSize(fontPx);
+	f.setBold(true);
+	const QFontMetrics fm(f);
+	const int outline = qMax(1, fontPx / 8);
+	const int pad = outline + 1;
+	text = fm.elidedText(text, Qt::ElideRight, qMax(8, maxW - 2 * pad));
+	const int tw = fm.horizontalAdvance(text);
+	const int th = fm.height();
+	QImage img(tw + 2 * pad, th + 2 * pad, QImage::Format_ARGB32_Premultiplied);
+	img.fill(Qt::transparent);
+	{
+		QPainter p(&img);
+		p.setRenderHint(QPainter::Antialiasing, true);
+		p.setRenderHint(QPainter::TextAntialiasing, true);
+		p.setFont(f);
+		QPainterPath path;
+		path.addText(pad, pad + fm.ascent(), f, text);
+		QPen pen(Qt::black, outline * 2.0, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+		p.strokePath(path, pen);
+		p.setPen(Qt::white);
+		p.drawText(pad, pad + fm.ascent(), text);
+	}
+	const QImage out = img.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+	buf = QByteArray(static_cast<qsizetype>(out.width()) * out.height() * 4, 0);
+	// 行の途中に詰め物が無いことを前提にせず、1行ずつ詰めて写す
+	for (int y = 0; y < out.height(); ++y)
+		memcpy(buf.data() + static_cast<qsizetype>(y) * out.width() * 4, out.constScanLine(y), static_cast<size_t>(out.width()) * 4);
+	*outW = out.width();
+	*outH = out.height();
+	return reinterpret_cast<const unsigned char *>(buf.constData());
+}
 
 extern "C" void *dvo_dock_create()
 {

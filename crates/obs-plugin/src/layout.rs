@@ -26,6 +26,53 @@ pub fn icon_px(s: crate::config::IconSize) -> Option<f32> {
     }
 }
 
+/// 名前の文字の高さ（px）の目安。絵の幅に対する割合（小・中・大）。最低 8px
+pub fn name_font_px(img_w: u32, size: crate::config::NameSize) -> u32 {
+    use crate::config::NameSize::*;
+    let r = match size {
+        Small => 0.10,
+        Medium => 0.15,
+        Large => 0.22,
+    };
+    ((img_w as f32 * r).round() as u32).max(8)
+}
+
+/// 名前の左上の位置（絵の左上を原点とした px）。`None`（表示しない）の時は None。
+/// 絵の位置・大きさには影響せず、はみ出す分はそのまま描く。
+/// - 下: 絵の下端から gap の下、上: 名前の下端が絵の上端から gap の上
+/// - 左右は align（左そろえ・中央・右そろえ）で、絵の幅の中に置く
+/// - 自由: (dx, dy) をそのまま使う
+pub fn name_origin(
+    mode: crate::config::NameMode,
+    align: crate::config::NameAlign,
+    img_w: f32,
+    img_h: f32,
+    name_w: f32,
+    name_h: f32,
+    gap: f32,
+    dx: f32,
+    dy: f32,
+) -> Option<(f32, f32)> {
+    use crate::config::{NameAlign, NameMode};
+    let x_aligned = match align {
+        NameAlign::Left => 0.0,
+        NameAlign::Center => (img_w - name_w) / 2.0,
+        NameAlign::Right => img_w - name_w,
+    };
+    match mode {
+        NameMode::None => None,
+        NameMode::Below => Some((x_aligned, img_h + gap)),
+        NameMode::Above => Some((x_aligned, -(name_h + gap))),
+        NameMode::Free => Some((dx, dy)),
+    }
+}
+
+/// 名前（文字の幅 text_w）が収まる最大の幅。絵の幅を目安にし、「自由」の時は絵の幅の2倍まで許す
+pub fn name_max_width(img_w: u32, mode: crate::config::NameMode) -> u32 {
+    let w = if mode == crate::config::NameMode::Free { img_w * 2 } else { img_w };
+    w.max(16)
+}
+
 /// 画面に表示される範囲（左上の位置と幅・高さ）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -189,6 +236,30 @@ mod tests {
 
     const CW: f32 = 1920.0;
     const CH: f32 = 1080.0;
+
+    #[test]
+    fn name_origin_positions() {
+        use crate::config::{NameAlign::*, NameMode::*};
+        let o = |m, a| name_origin(m, a, 200.0, 300.0, 100.0, 20.0, 4.0, -7.0, 9.0);
+        assert_eq!(o(None, Center), Option::None);
+        assert_eq!(o(Below, Center), Some((50.0, 304.0)));
+        assert_eq!(o(Below, Left), Some((0.0, 304.0)));
+        assert_eq!(o(Below, Right), Some((100.0, 304.0)));
+        assert_eq!(o(Above, Center), Some((50.0, -24.0)));
+        // 自由は左右そろえに関係なくずれのまま（負も可）
+        assert_eq!(o(Free, Right), Some((-7.0, 9.0)));
+    }
+
+    #[test]
+    fn name_font_and_width() {
+        use crate::config::{NameMode, NameSize};
+        assert_eq!(name_font_px(160, NameSize::Medium), 24);
+        assert!(name_font_px(160, NameSize::Large) > name_font_px(160, NameSize::Small));
+        assert_eq!(name_font_px(10, NameSize::Small), 8);
+        assert_eq!(name_max_width(160, NameMode::Below), 160);
+        assert_eq!(name_max_width(160, NameMode::Free), 320);
+        assert_eq!(name_max_width(4, NameMode::Below), 16);
+    }
 
     #[test]
     fn bring_inside_moves_only_mostly_outside() {
