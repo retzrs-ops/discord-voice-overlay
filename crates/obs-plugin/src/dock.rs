@@ -12,6 +12,7 @@ use std::sync::Mutex;
 use discord_voice::{CredentialStore, Credentials};
 use serde_json::json;
 
+use crate::config::{DisplaySettings, Effect, ImageMode, MAX_INTENSITY, MIN_INTENSITY};
 use crate::ffi;
 use crate::images::{self, Rgba};
 use crate::manager;
@@ -95,25 +96,39 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
             "最初の設定がまだです。下の案内にそって、設定してください".to_string()
         };
         let talking = lock(&p.talking).clone();
-        let members: Vec<_> = lock(&p.manager)
-            .members
+        let mgr_members = lock(&p.manager).members.clone();
+        let members: Vec<_> = {
+            let cfg = lock(&p.config);
+            mgr_members
             .iter()
             .map(|m| {
+                let mc = cfg.members.get(&m.user_id).cloned().unwrap_or_default();
                 json!({
+                    "image_mode": mc.image_mode.as_str(),
+                    "img_silent": mc.img_silent,
+                    "img_talk": mc.img_talk,
                     "id": m.user_id,
                     "name": m.display_name,
                     "avatar_url": m.avatar_url(64),
                     "speaking": talking.get(&m.user_id).copied().unwrap_or(false),
                 })
             })
-            .collect();
-        let scene = lock(&p.config).target_scene.clone().unwrap_or_default();
+            .collect()
+        };
+        let (scene, d) = {
+            let c = lock(&p.config);
+            (c.target_scene.clone().unwrap_or_default(), c.display)
+        };
         let v = json!({
             "status": status,
             "configured": configured,
             "scene": scene,
             "scenes": scene_names(),
             "members": members,
+            "display": {
+                "effect": d.effect.as_str(),
+                "intensity": d.intensity,
+            },
         });
         keep(&SNAPSHOT, &v.to_string())
     })
@@ -202,6 +217,12 @@ pub extern "C" fn dvo_clear_credentials() -> *const c_char {
     .unwrap_or(c"内部のエラーで消せませんでした".as_ptr())
 }
 
+/// ドック（C++）からOBSのログへ1行出す
+#[no_mangle]
+pub unsafe extern "C" fn dvo_log_info(msg: *const c_char) {
+    guard("dvo_log_info", || log_info(&cstr_to_string(msg)));
+}
+
 /// 参加者を並べるシーンを変える
 #[no_mangle]
 pub unsafe extern "C" fn dvo_set_scene(name: *const c_char) {
@@ -210,5 +231,43 @@ pub unsafe extern "C" fn dvo_set_scene(name: *const c_char) {
         if !name.is_empty() {
             manager::change_scene(&name);
         }
+    });
+}
+
+/// 表示の設定（全員共通）を変えて保存する。すでに並んでいるソースにも、次の描画から効く
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int) {
+    guard("dvo_set_display", || {
+        let p = plugin();
+        {
+            let mut c = lock(&p.config);
+            c.display = DisplaySettings {
+                effect: Effect::parse(&cstr_to_string(effect)),
+                intensity: i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY),
+            };
+        }
+        p.save_config();
+    });
+}
+
+/// 参加者ひとりの絵の設定を変えて保存し、並んでいるソースにも反映する
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_member_image(user_id: *const c_char, mode: *const c_char, silent: *const c_char, talk: *const c_char) {
+    guard("dvo_set_member_image", || {
+        let id = cstr_to_string(user_id);
+        if id.is_empty() {
+            return;
+        }
+        let (mode, silent, talk) = (ImageMode::parse(&cstr_to_string(mode)), cstr_to_string(silent), cstr_to_string(talk));
+        let p = plugin();
+        {
+            let mut c = lock(&p.config);
+            let m = c.members.entry(id.clone()).or_default();
+            m.image_mode = mode;
+            m.img_silent = silent.clone();
+            m.img_talk = talk.clone();
+        }
+        p.save_config();
+        manager::apply_member_images(&id, mode, &silent, &talk);
     });
 }

@@ -1,4 +1,4 @@
-//! 参加者1人ぶんのソース。黙り・口開き・口閉じの絵を切り替え、喋っている間は動かす。
+//! 参加者1人ぶんのソース。黙っている時・喋っている時の絵を切り替え、喋っている間は動かす。
 //!
 //! 画像の読み込み（ファイル・アイコンの取得）は別スレッドで行い、
 //! 絵（テクスチャ）は描画スレッドの video_render の中で作る。
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::anim::{Animator, Frame};
-use crate::config::{Emphasis, ImageMode, Motion, DEFAULT_EMPHASIS_COLOR, DEFAULT_EMPHASIS_WIDTH};
+use crate::config::{intensity_scale, DisplaySettings, Effect, ImageMode};
 use crate::ffi::{self, gs_effect_t, gs_texture_t, obs_data_t, obs_properties_t, obs_source_t};
 use crate::images::{self, Rgba};
 use crate::outline::{self, DistField, PAD};
@@ -22,13 +22,7 @@ pub const K_DISPLAY_NAME: &CStr = c"display_name";
 pub const K_AVATAR_URL: &CStr = c"avatar_url";
 pub const K_IMAGE_MODE: &CStr = c"image_mode";
 pub const K_IMG_SILENT: &CStr = c"img_silent";
-pub const K_IMG_OPEN: &CStr = c"img_open";
-pub const K_IMG_CLOSED: &CStr = c"img_closed";
-pub const K_FLAP_SPEED: &CStr = c"flap_speed";
-pub const K_MOTION: &CStr = c"motion";
-pub const K_EMPHASIS: &CStr = c"emphasis";
-pub const K_EMPHASIS_COLOR: &CStr = c"emphasis_color";
-pub const K_EMPHASIS_WIDTH: &CStr = c"emphasis_width";
+pub const K_IMG_TALK: &CStr = c"img_talk";
 
 /// 縁取り・光る用のシェーダー（OBS の .effect 書式）。
 /// image は余白なしの絵、dist は余白つきの距離場（R8。値×63.75 が画素単位の距離）。
@@ -140,27 +134,10 @@ pub unsafe fn destroy_effect() {
     }
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// OBS の色（0xAABBGGRR）を、線形にして不透明度を掛けた色にする
-fn emphasis_color_vec4(c: u32) -> ffi::Vec4 {
-    let r = srgb_to_linear((c & 0xFF) as f32 / 255.0);
-    let g = srgb_to_linear(((c >> 8) & 0xFF) as f32 / 255.0);
-    let b = srgb_to_linear(((c >> 16) & 0xFF) as f32 / 255.0);
-    let a = ((c >> 24) & 0xFF) as f32 / 255.0;
-    ffi::Vec4 { x: r * a, y: g * a, z: b * a, w: a }
-}
-
 #[derive(Clone, PartialEq, Debug)]
 enum Spec {
     Avatar(String),
-    Files([String; 3]),
+    Files([String; 2]),
 }
 
 struct Tex {
@@ -171,18 +148,16 @@ struct Tex {
     h: u32,
 }
 
-type Loaded = [Option<(Rgba, DistField)>; 3];
+type Loaded = [Option<(Rgba, DistField)>; 2];
 
 struct State {
     user_id: String,
     anim: Animator,
-    motion: Motion,
-    emphasis: Emphasis,
-    emphasis_color: u32,
-    emphasis_width: i64,
+    /// 表示の設定（全員共通。video_tick のたびに設定から読み直す）
+    display: DisplaySettings,
     spec: Option<Spec>,
-    /// 0: 黙り 1: 口開き 2: 口閉じ
-    tex: [Option<Tex>; 3],
+    /// 0: 黙っている時 1: 喋っている時
+    tex: [Option<Tex>; 2],
     size: (u32, u32),
 }
 
@@ -219,12 +194,12 @@ impl MemberSource {
         let pending = self.pending.clone();
         std::thread::spawn(move || {
             let loaded: Loaded = match &spec {
-                Spec::Avatar(url) if url.is_empty() => [None, None, None],
+                Spec::Avatar(url) if url.is_empty() => [None, None],
                 Spec::Avatar(url) => match images::fetch_avatar(url) {
-                    Ok(img) => [with_dist(img), None, None],
+                    Ok(img) => [with_dist(img), None],
                     Err(e) => {
                         log_warn(&e);
-                        [None, None, None]
+                        [None, None]
                     }
                 },
                 Spec::Files(paths) => {
@@ -234,7 +209,7 @@ impl MemberSource {
                         }
                         images::load_file(p).map_err(|e| log_warn(&e)).ok().and_then(with_dist)
                     };
-                    [load(&paths[0]), load(&paths[1]), load(&paths[2])]
+                    [load(&paths[0]), load(&paths[1])]
                 }
             };
             if generation.load(Ordering::SeqCst) == gen {
@@ -243,15 +218,10 @@ impl MemberSource {
         });
     }
 
-    unsafe fn apply_settings(&self, settings: *mut obs_data_t) -> (String, ImageMode, [String; 3], i64, Motion, Emphasis, u32, i64) {
+    unsafe fn apply_settings(&self, settings: *mut obs_data_t) -> (String, ImageMode, [String; 2]) {
         let user_id = get_str(settings, K_USER_ID);
         let mode = ImageMode::parse(&get_str(settings, K_IMAGE_MODE));
-        let files = [get_str(settings, K_IMG_SILENT), get_str(settings, K_IMG_OPEN), get_str(settings, K_IMG_CLOSED)];
-        let flap = ffi::obs_data_get_int(settings, K_FLAP_SPEED.as_ptr());
-        let motion = Motion::parse(&get_str(settings, K_MOTION));
-        let emphasis = Emphasis::parse(&get_str(settings, K_EMPHASIS));
-        let emphasis_color = ffi::obs_data_get_int(settings, K_EMPHASIS_COLOR.as_ptr()) as u32;
-        let emphasis_width = ffi::obs_data_get_int(settings, K_EMPHASIS_WIDTH.as_ptr()).clamp(1, 40);
+        let files = [get_str(settings, K_IMG_SILENT), get_str(settings, K_IMG_TALK)];
         let spec = match mode {
             ImageMode::Avatar => Spec::Avatar(get_str(settings, K_AVATAR_URL)),
             ImageMode::Files => Spec::Files(files.clone()),
@@ -259,11 +229,6 @@ impl MemberSource {
         let reload = {
             let mut st = lock(&self.state);
             st.user_id = user_id.clone();
-            st.anim.flap_speed = flap;
-            st.motion = motion;
-            st.emphasis = emphasis;
-            st.emphasis_color = emphasis_color;
-            st.emphasis_width = emphasis_width;
             if st.spec.as_ref() != Some(&spec) {
                 st.spec = Some(spec.clone());
                 true
@@ -274,7 +239,7 @@ impl MemberSource {
         if reload {
             self.start_load(spec);
         }
-        (user_id, mode, files, flap, motion, emphasis, emphasis_color, emphasis_width)
+        (user_id, mode, files)
     }
 }
 
@@ -286,17 +251,13 @@ unsafe extern "C" fn get_name(_type_data: *mut c_void) -> *const c_char {
 
 unsafe extern "C" fn create(settings: *mut obs_data_t, _source: *mut obs_source_t) -> *mut c_void {
     guard("create", || {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
         let ms = Box::new(MemberSource {
             state: Mutex::new(State {
                 user_id: String::new(),
-                anim: Animator::new(seed),
-                motion: Motion::default(),
-                emphasis: Emphasis::default(),
-                emphasis_color: DEFAULT_EMPHASIS_COLOR,
-                emphasis_width: DEFAULT_EMPHASIS_WIDTH,
+                anim: Animator::new(),
+                display: DisplaySettings::default(),
                 spec: None,
-                tex: [None, None, None],
+                tex: [None, None],
                 size: (0, 0),
             }),
             pending: Arc::new(Mutex::new(None)),
@@ -333,11 +294,6 @@ unsafe extern "C" fn get_height(data: *mut c_void) -> u32 {
 
 unsafe extern "C" fn get_defaults(settings: *mut obs_data_t) {
     ffi::obs_data_set_default_string(settings, K_IMAGE_MODE.as_ptr(), c"avatar".as_ptr());
-    ffi::obs_data_set_default_int(settings, K_FLAP_SPEED.as_ptr(), crate::config::DEFAULT_FLAP_SPEED);
-    ffi::obs_data_set_default_string(settings, K_MOTION.as_ptr(), c"bounce".as_ptr());
-    ffi::obs_data_set_default_string(settings, K_EMPHASIS.as_ptr(), c"outline".as_ptr());
-    ffi::obs_data_set_default_int(settings, K_EMPHASIS_COLOR.as_ptr(), DEFAULT_EMPHASIS_COLOR as i64);
-    ffi::obs_data_set_default_int(settings, K_EMPHASIS_WIDTH.as_ptr(), DEFAULT_EMPHASIS_WIDTH);
 }
 
 unsafe extern "C" fn get_properties(_data: *mut c_void) -> *mut obs_properties_t {
@@ -345,7 +301,7 @@ unsafe extern "C" fn get_properties(_data: *mut c_void) -> *mut obs_properties_t
     ffi::obs_properties_add_text(
         props,
         c"info".as_ptr(),
-        c"このソースはDiscordのVC参加者に合わせて自動で追加・削除されます。ここで変えた設定はユーザーIDごとに保存され、次に参加した時も使われます。".as_ptr(),
+        c"このソースはDiscordのVC参加者に合わせて自動で追加・削除されます。画像の設定はユーザーIDごとに保存され、次に参加した時も使われます。喋った時の強調や動きは、ドック「Discordボイスオーバーレイ」の「表示の設定」で変えます。".as_ptr(),
         ffi::OBS_TEXT_INFO,
     );
     let mode = ffi::obs_properties_add_list(props, K_IMAGE_MODE.as_ptr(), c"画像の種類".as_ptr(), ffi::OBS_COMBO_TYPE_LIST, ffi::OBS_COMBO_FORMAT_STRING);
@@ -353,31 +309,16 @@ unsafe extern "C" fn get_properties(_data: *mut c_void) -> *mut obs_properties_t
     ffi::obs_property_list_add_string(mode, c"画像ファイル".as_ptr(), c"files".as_ptr());
 
     let filter = c"画像 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;すべてのファイル (*.*)".as_ptr();
-    ffi::obs_properties_add_path(props, K_IMG_SILENT.as_ptr(), c"黙りの画像".as_ptr(), ffi::OBS_PATH_FILE, filter, std::ptr::null());
-    ffi::obs_properties_add_path(props, K_IMG_OPEN.as_ptr(), c"喋り（口開き）の画像".as_ptr(), ffi::OBS_PATH_FILE, filter, std::ptr::null());
-    ffi::obs_properties_add_path(props, K_IMG_CLOSED.as_ptr(), c"喋り（口閉じ）の画像".as_ptr(), ffi::OBS_PATH_FILE, filter, std::ptr::null());
+    ffi::obs_properties_add_path(props, K_IMG_SILENT.as_ptr(), c"黙っている時の画像".as_ptr(), ffi::OBS_PATH_FILE, filter, std::ptr::null());
+    ffi::obs_properties_add_path(props, K_IMG_TALK.as_ptr(), c"喋っている時の画像（なくても大丈夫です）".as_ptr(), ffi::OBS_PATH_FILE, filter, std::ptr::null());
 
-    ffi::obs_properties_add_int_slider(props, K_FLAP_SPEED.as_ptr(), c"口パクの速さ（1:ゆっくり〜5:速い）".as_ptr(), 1, 5, 1);
-
-    let motion = ffi::obs_properties_add_list(props, K_MOTION.as_ptr(), c"喋っている時の動き".as_ptr(), ffi::OBS_COMBO_TYPE_LIST, ffi::OBS_COMBO_FORMAT_STRING);
-    ffi::obs_property_list_add_string(motion, c"なし".as_ptr(), c"none".as_ptr());
-    ffi::obs_property_list_add_string(motion, c"跳ねる".as_ptr(), c"bounce".as_ptr());
-    ffi::obs_property_list_add_string(motion, c"揺れる".as_ptr(), c"shake".as_ptr());
-    ffi::obs_property_list_add_string(motion, c"拡大".as_ptr(), c"zoom".as_ptr());
-
-    let emph = ffi::obs_properties_add_list(props, K_EMPHASIS.as_ptr(), c"喋っている時の強調".as_ptr(), ffi::OBS_COMBO_TYPE_LIST, ffi::OBS_COMBO_FORMAT_STRING);
-    ffi::obs_property_list_add_string(emph, c"なし".as_ptr(), c"none".as_ptr());
-    ffi::obs_property_list_add_string(emph, c"縁取り".as_ptr(), c"outline".as_ptr());
-    ffi::obs_property_list_add_string(emph, c"光る".as_ptr(), c"glow".as_ptr());
-    ffi::obs_properties_add_color_alpha(props, K_EMPHASIS_COLOR.as_ptr(), c"強調の色".as_ptr());
-    ffi::obs_properties_add_int_slider(props, K_EMPHASIS_WIDTH.as_ptr(), c"強調の太さ（px）".as_ptr(), 1, 40, 1);
     props
 }
 
 /// プロパティ画面で変えられた時。ユーザーIDごとの設定にも書き戻す
 unsafe extern "C" fn update(data: *mut c_void, settings: *mut obs_data_t) {
     guard("update", || {
-        let (user_id, mode, files, flap, motion, emphasis, emphasis_color, emphasis_width) = self_ref(data).apply_settings(settings);
+        let (user_id, mode, files) = self_ref(data).apply_settings(settings);
         if user_id.is_empty() {
             return;
         }
@@ -386,15 +327,9 @@ unsafe extern "C" fn update(data: *mut c_void, settings: *mut obs_data_t) {
             let mut cfg = lock(&p.config);
             let m = cfg.members.entry(user_id).or_default();
             m.image_mode = mode;
-            let [s, o, c] = files;
+            let [s, t] = files;
             m.img_silent = s;
-            m.img_open = o;
-            m.img_closed = c;
-            m.flap_speed = flap;
-            m.motion = motion;
-            m.emphasis = emphasis;
-            m.emphasis_color = emphasis_color;
-            m.emphasis_width = emphasis_width;
+            m.img_talk = t;
         }
         p.save_config();
     });
@@ -405,12 +340,14 @@ unsafe extern "C" fn video_tick(data: *mut c_void, seconds: f32) {
         let ms = self_ref(data);
         let mut st = lock(&ms.state);
         let talking = lock(&plugin().talking).get(&st.user_id).copied().unwrap_or(false);
+        let display = lock(&plugin().config).display;
+        st.display = display;
         st.anim.set_talking(talking);
         st.anim.tick(seconds);
     });
 }
 
-unsafe extern "C" fn video_render(data: *mut c_void, effect: *mut gs_effect_t) {
+unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) {
     guard("video_render", || {
         let ms = self_ref(data);
         let mut st = lock(&ms.state);
@@ -436,9 +373,8 @@ unsafe extern "C" fn video_render(data: *mut c_void, effect: *mut gs_effect_t) {
 
         let pick = |i: usize| st.tex[i].as_ref();
         let tex = match st.anim.frame() {
-            Frame::Silent => pick(0).or(pick(2)).or(pick(1)),
-            Frame::Open => pick(1).or(pick(0)),
-            Frame::Closed => pick(2).or(pick(0)),
+            Frame::Silent => pick(0).or(pick(1)),
+            Frame::Talking => pick(1).or(pick(0)),
         };
         let Some(tex) = tex else { return };
         let (w, h) = (st.size.0 as f32, st.size.1 as f32);
@@ -446,18 +382,20 @@ unsafe extern "C" fn video_render(data: *mut c_void, effect: *mut gs_effect_t) {
         let t = st.anim.time;
 
         ffi::gs_matrix_push();
+        let k = intensity_scale(st.display.intensity);
         if amp > 0.0 {
-            match st.motion {
-                Motion::None => {}
-                Motion::Bounce => ffi::gs_matrix_translate3f(0.0, -(t * 12.0).sin().abs() * h * 0.06 * amp, 0.0),
-                Motion::Shake => {
+            match st.display.effect {
+                // 強度は振れ幅・拡大量に比例（5が従来の量）
+                Effect::None | Effect::Outline | Effect::Glow => {}
+                Effect::Bounce => ffi::gs_matrix_translate3f(0.0, -(t * 12.0).sin().abs() * h * 0.06 * k * amp, 0.0),
+                Effect::Shake => {
                     // 足元を軸に左右へ揺らす
                     ffi::gs_matrix_translate3f(w / 2.0, h, 0.0);
-                    ffi::gs_matrix_rotaa4f(0.0, 0.0, 1.0, (t * 14.0).sin() * 0.06 * amp);
+                    ffi::gs_matrix_rotaa4f(0.0, 0.0, 1.0, (t * 14.0).sin() * 0.06 * k * amp);
                     ffi::gs_matrix_translate3f(-w / 2.0, -h, 0.0);
                 }
-                Motion::Zoom => {
-                    let s = 1.0 + 0.08 * amp;
+                Effect::Pop => {
+                    let s = 1.0 + 0.08 * k * amp;
                     ffi::gs_matrix_translate3f(w / 2.0, h / 2.0, 0.0);
                     ffi::gs_matrix_scale3f(s, s, 1.0);
                     ffi::gs_matrix_translate3f(-w / 2.0, -h / 2.0, 0.0);
@@ -469,17 +407,17 @@ unsafe extern "C" fn video_render(data: *mut c_void, effect: *mut gs_effect_t) {
         ffi::gs_enable_framebuffer_srgb(true);
         ffi::gs_blend_state_push();
         ffi::gs_blend_function(ffi::GS_BLEND_ONE, ffi::GS_BLEND_INVSRCALPHA);
-        let custom = if st.emphasis != Emphasis::None && amp > 0.001 && !tex.dist.is_null() { emphasis_effect() } else { std::ptr::null_mut() };
+        let custom = if st.display.effect.is_emphasis() && amp > 0.001 && !tex.dist.is_null() { emphasis_effect() } else { std::ptr::null_mut() };
         if !custom.is_null() {
             let prm = |n: &CStr| ffi::gs_effect_get_param_by_name(custom, n.as_ptr());
             ffi::gs_effect_set_texture_srgb(prm(c"image"), tex.ptr);
             ffi::gs_effect_set_texture(prm(c"dist"), tex.dist);
-            ffi::gs_effect_set_vec4(prm(c"color"), &emphasis_color_vec4(st.emphasis_color));
+            ffi::gs_effect_set_vec4(prm(c"color"), &ffi::Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
             ffi::gs_effect_set_vec2(prm(c"img_size"), &ffi::Vec2 { x: tex.w as f32, y: tex.h as f32 });
             ffi::gs_effect_set_float(prm(c"pad"), PAD as f32);
-            ffi::gs_effect_set_float(prm(c"width"), st.emphasis_width as f32);
-            ffi::gs_effect_set_int(prm(c"mode"), if st.emphasis == Emphasis::Glow { 2 } else { 1 });
-            ffi::gs_effect_set_float(prm(c"strength"), amp.clamp(0.0, 1.0));
+            ffi::gs_effect_set_float(prm(c"width"), k * 6.0);
+            ffi::gs_effect_set_int(prm(c"mode"), if st.display.effect == Effect::Glow { 2 } else { 1 });
+            ffi::gs_effect_set_float(prm(c"strength"), (if st.display.effect == Effect::Glow { amp * (0.5 + 0.1 * st.display.intensity as f32).min(1.0) } else { amp }).clamp(0.0, 1.0));
             ffi::gs_effect_set_float(prm(c"time"), t);
             // 余白ぶん左上へずらし、余白込みの四角を描く（ソースの大きさは元の絵のまま）
             ffi::gs_matrix_translate3f(-(PAD as f32), -(PAD as f32), 0.0);
@@ -487,9 +425,15 @@ unsafe extern "C" fn video_render(data: *mut c_void, effect: *mut gs_effect_t) {
                 ffi::gs_draw_sprite(std::ptr::null_mut(), 0, tex.w + 2 * PAD, tex.h + 2 * PAD);
             }
         } else {
-            let param = ffi::gs_effect_get_param_by_name(effect, c"image".as_ptr());
-            ffi::gs_effect_set_texture_srgb(param, tex.ptr);
-            ffi::gs_draw_sprite(tex.ptr, 0, st.size.0, st.size.1);
+            // OBS_SOURCE_CUSTOM_DRAW のため effect は渡されない。既定エフェクトを自分で回して描く
+            let base = ffi::obs_get_base_effect(ffi::OBS_EFFECT_DEFAULT);
+            if !base.is_null() {
+                let param = ffi::gs_effect_get_param_by_name(base, c"image".as_ptr());
+                ffi::gs_effect_set_texture_srgb(param, tex.ptr);
+                while ffi::gs_effect_loop(base, c"Draw".as_ptr()) {
+                    ffi::gs_draw_sprite(tex.ptr, 0, st.size.0, st.size.1);
+                }
+            }
         }
         ffi::gs_blend_state_pop();
         ffi::gs_enable_framebuffer_srgb(previous);
@@ -501,7 +445,7 @@ pub unsafe fn register() {
     let info = ffi::ObsSourceInfo {
         id: SOURCE_ID.as_ptr(),
         type_: ffi::OBS_SOURCE_TYPE_INPUT,
-        output_flags: ffi::OBS_SOURCE_VIDEO | ffi::OBS_SOURCE_SRGB | ffi::OBS_SOURCE_DO_NOT_DUPLICATE,
+        output_flags: ffi::OBS_SOURCE_VIDEO | ffi::OBS_SOURCE_CUSTOM_DRAW | ffi::OBS_SOURCE_SRGB | ffi::OBS_SOURCE_DO_NOT_DUPLICATE,
         get_name: Some(get_name),
         create: Some(create),
         destroy: Some(destroy),

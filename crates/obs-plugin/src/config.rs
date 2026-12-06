@@ -11,7 +11,7 @@ pub enum ImageMode {
     /// Discordアイコン（丸く切り抜く）
     #[default]
     Avatar,
-    /// 画像ファイル（黙り・口開き・口閉じ）
+    /// 画像ファイル（黙っている時・喋っている時）
     Files,
 }
 
@@ -27,78 +27,64 @@ impl ImageMode {
     }
 }
 
+/// 喋っている間のエフェクト（動き系と、縁取り・光る）。1つだけ選ぶ
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum Motion {
+pub enum Effect {
     None,
     /// 跳ねる
     #[default]
     Bounce,
     /// 揺れる
     Shake,
-    /// 拡大
-    Zoom,
-}
-
-impl Motion {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Motion::None => "none",
-            Motion::Bounce => "bounce",
-            Motion::Shake => "shake",
-            Motion::Zoom => "zoom",
-        }
-    }
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "none" => Motion::None,
-            "shake" => Motion::Shake,
-            "zoom" => Motion::Zoom,
-            _ => Motion::Bounce,
-        }
-    }
-}
-
-/// 喋っている間の強調
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Emphasis {
-    None,
-    /// 縁取り
-    #[default]
+    /// ポップアップ（ふくらむ）
+    Pop,
+    /// 縁取り（白）
     Outline,
-    /// 光る
+    /// 光る（白）
     Glow,
 }
 
-impl Emphasis {
+impl Effect {
     pub fn as_str(self) -> &'static str {
         match self {
-            Emphasis::None => "none",
-            Emphasis::Outline => "outline",
-            Emphasis::Glow => "glow",
+            Effect::None => "none",
+            Effect::Bounce => "bounce",
+            Effect::Shake => "shake",
+            Effect::Pop => "pop",
+            Effect::Outline => "outline",
+            Effect::Glow => "glow",
         }
     }
     pub fn parse(s: &str) -> Self {
         match s {
-            "outline" => Emphasis::Outline,
-            "glow" => Emphasis::Glow,
-            _ => Emphasis::None,
+            "bounce" => Effect::Bounce,
+            "shake" => Effect::Shake,
+            "pop" => Effect::Pop,
+            "outline" => Effect::Outline,
+            "glow" => Effect::Glow,
+            _ => Effect::None,
         }
+    }
+    /// 縁取り・光る（強調シェーダーを使うもの）か
+    pub fn is_emphasis(self) -> bool {
+        matches!(self, Effect::Outline | Effect::Glow)
     }
 }
 
-pub const DEFAULT_EMPHASIS_WIDTH: i64 = 6;
-/// 0xAABBGGRR（OBSの色の形式）。白、不透明
-pub const DEFAULT_EMPHASIS_COLOR: u32 = 0xFFFF_FFFF;
+pub const MIN_INTENSITY: i64 = 1;
+pub const MAX_INTENSITY: i64 = 10;
+pub const DEFAULT_INTENSITY: i64 = 5;
 
-fn default_emphasis_width() -> i64 {
-    DEFAULT_EMPHASIS_WIDTH
+fn default_intensity() -> i64 {
+    DEFAULT_INTENSITY
 }
 
-fn default_emphasis_color() -> u32 {
-    DEFAULT_EMPHASIS_COLOR
+/// 強度（1〜10）を、初期値5を1.0とした倍率にする
+pub fn intensity_scale(intensity: i64) -> f32 {
+    intensity.clamp(MIN_INTENSITY, MAX_INTENSITY) as f32 / DEFAULT_INTENSITY as f32
 }
+
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
@@ -106,12 +92,6 @@ pub struct Transform {
     pub y: f32,
     pub sx: f32,
     pub sy: f32,
-}
-
-pub const DEFAULT_FLAP_SPEED: i64 = 3;
-
-fn default_flap() -> i64 {
-    DEFAULT_FLAP_SPEED
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -123,24 +103,9 @@ pub struct MemberConfig {
     pub image_mode: ImageMode,
     #[serde(default)]
     pub img_silent: String,
-    #[serde(default)]
-    pub img_open: String,
-    #[serde(default)]
-    pub img_closed: String,
-    /// 口パクの速さ 1（ゆっくり）〜 5（速い）
-    #[serde(default = "default_flap")]
-    pub flap_speed: i64,
-    #[serde(default)]
-    pub motion: Motion,
-    /// 喋っている間の強調（縁取り・光る）
-    #[serde(default)]
-    pub emphasis: Emphasis,
-    /// 強調の色（0xAABBGGRR）
-    #[serde(default = "default_emphasis_color")]
-    pub emphasis_color: u32,
-    /// 強調の太さ（画素）
-    #[serde(default = "default_emphasis_width")]
-    pub emphasis_width: i64,
+    /// 喋っている時の絵（任意）。古い版の img_open を読み替える。img_closed は読み捨て
+    #[serde(default, alias = "img_open")]
+    pub img_talk: String,
     #[serde(default)]
     pub transform: Option<Transform>,
 }
@@ -151,15 +116,26 @@ impl Default for MemberConfig {
             display_name: String::new(),
             image_mode: ImageMode::Avatar,
             img_silent: String::new(),
-            img_open: String::new(),
-            img_closed: String::new(),
-            flap_speed: DEFAULT_FLAP_SPEED,
-            motion: Motion::default(),
-            emphasis: Emphasis::default(),
-            emphasis_color: DEFAULT_EMPHASIS_COLOR,
-            emphasis_width: DEFAULT_EMPHASIS_WIDTH,
+            img_talk: String::new(),
             transform: None,
         }
+    }
+}
+
+/// 表示の設定（全員共通。ドックで変える）
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DisplaySettings {
+    /// 喋っている間のエフェクト（1つだけ）
+    #[serde(default)]
+    pub effect: Effect,
+    /// エフェクトの強さ（1〜10。既定5）
+    #[serde(default = "default_intensity")]
+    pub intensity: i64,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self { effect: Effect::default(), intensity: DEFAULT_INTENSITY }
     }
 }
 
@@ -168,6 +144,9 @@ pub struct AppConfig {
     /// 参加者を並べるシーンの名前。未設定なら最初に使った時の現在のシーン
     #[serde(default)]
     pub target_scene: Option<String>,
+    /// 表示の設定（全員共通）
+    #[serde(default)]
+    pub display: DisplaySettings,
     #[serde(default)]
     pub members: BTreeMap<String, MemberConfig>,
 }
@@ -211,10 +190,10 @@ mod tests {
     fn roundtrip_and_defaults() {
         let dir = std::env::temp_dir().join(format!("dvo-config-test-{}", std::process::id()));
         let path = dir.join("members.json");
-        let mut c = AppConfig { target_scene: Some("配信".into()), ..Default::default() };
+        let mut c = AppConfig { target_scene: Some("配信".into()), display: DisplaySettings { effect: Effect::Shake, ..Default::default() }, ..Default::default() };
         c.members.insert(
             "1".into(),
-            MemberConfig { image_mode: ImageMode::Files, img_silent: r"C:\絵\黙り.png".into(), motion: Motion::Shake, transform: Some(Transform { x: 1.0, y: 2.0, sx: 0.5, sy: 0.5 }), ..Default::default() },
+            MemberConfig { image_mode: ImageMode::Files, img_silent: r"C:\絵\黙り.png".into(), transform: Some(Transform { x: 1.0, y: 2.0, sx: 0.5, sy: 0.5 }), ..Default::default() },
         );
         c.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path), c);
@@ -222,8 +201,8 @@ mod tests {
         // 古い・欠けた項目は既定値で埋まる
         std::fs::write(&path, r#"{"members":{"2":{"display_name":"x"}}}"#).unwrap();
         let c2 = AppConfig::load(&path);
-        assert_eq!(c2.members["2"].flap_speed, DEFAULT_FLAP_SPEED);
-        assert_eq!(c2.members["2"].motion, Motion::Bounce);
+        assert_eq!(c2.display, DisplaySettings::default());
+        assert_eq!(c2.display.effect, Effect::Bounce);
 
         // 壊れていたら空にして、元は残す
         std::fs::write(&path, "{壊れ").unwrap();
@@ -233,25 +212,39 @@ mod tests {
     }
 
     #[test]
-    fn old_json_gets_emphasis_defaults() {
+    fn old_img_open_becomes_talk_and_closed_dropped() {
+        let dir = std::env::temp_dir().join(format!("dvo-config-test-old-{}", std::process::id()));
+        let path = dir.join("members.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, r#"{"display":{"flap_speed":5},"members":{"4":{"img_silent":"s.png","img_open":"o.png","img_closed":"c.png"}}}"#).unwrap();
+        let c = AppConfig::load(&path);
+        assert_eq!(c.members["4"].img_silent, "s.png");
+        assert_eq!(c.members["4"].img_talk, "o.png");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn display_defaults_and_old_member_values_ignored() {
         let dir = std::env::temp_dir().join(format!("dvo-config-test-emph-{}", std::process::id()));
         let path = dir.join("members.json");
-        // 強調の項目が無い古いファイル
+        // 表示の設定が無い古いファイル（参加者ごとの強調などは読み捨てる）
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, r#"{"members":{"3":{"display_name":"y","motion":"zoom"}}}"#).unwrap();
+        std::fs::write(&path, r#"{"members":{"3":{"display_name":"y","motion":"zoom","emphasis":"glow"}}}"#).unwrap();
         let c = AppConfig::load(&path);
-        let m = &c.members["3"];
-        assert_eq!(m.emphasis, Emphasis::Outline);
-        assert_eq!(m.emphasis_color, DEFAULT_EMPHASIS_COLOR);
-        assert_eq!(m.emphasis_width, DEFAULT_EMPHASIS_WIDTH);
-        assert_eq!(m.motion, Motion::Zoom);
+        assert_eq!(c.display, DisplaySettings::default());
+        assert_eq!(c.display.effect, Effect::Bounce);
+        assert_eq!(c.display.intensity, DEFAULT_INTENSITY);
+        assert_eq!(c.members["3"].display_name, "y");
 
         // 知らない文字列は None、保存して読み直しても同じ
-        assert_eq!(Emphasis::parse("bogus"), Emphasis::None);
-        assert_eq!(Emphasis::parse("glow"), Emphasis::Glow);
-        assert_eq!(Emphasis::parse(Emphasis::None.as_str()), Emphasis::None);
+        assert_eq!(Effect::parse("bogus"), Effect::None);
+        assert_eq!(Effect::parse("pop"), Effect::Pop);
+        assert_eq!(Effect::parse(Effect::Glow.as_str()), Effect::Glow);
+        assert_eq!(intensity_scale(5), 1.0);
+        assert_eq!(intensity_scale(99), 2.0);
         let mut c2 = c.clone();
-        c2.members.get_mut("3").unwrap().emphasis = Emphasis::Glow;
+        c2.display.effect = Effect::Glow;
+        c2.members.get_mut("3").unwrap().img_talk = "a.png".into();
         c2.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path), c2);
         let _ = std::fs::remove_dir_all(dir);

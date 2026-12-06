@@ -5,7 +5,18 @@
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QByteArray>
+#include <QDockWidget>
+#include <QMainWindow>
+#include <QScreen>
+#include <QWindow>
+#include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QGroupBox>
+#include <QSlider>
+#include <QSpinBox>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHash>
@@ -16,6 +27,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -25,6 +37,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <functional>
 #include <vector>
 
 extern "C" {
@@ -33,6 +46,9 @@ const unsigned char *dvo_avatar_rgba(const char *url, int *w, int *h);
 const char *dvo_save_credentials(const char *id, const char *secret);
 const char *dvo_clear_credentials();
 void dvo_set_scene(const char *name);
+void dvo_log_info(const char *msg);
+void dvo_set_display(const char *effect, int intensity);
+void dvo_set_member_image(const char *user_id, const char *mode, const char *silent, const char *talk);
 }
 
 namespace {
@@ -59,6 +75,21 @@ QString fromUtf8(const char *s)
 	return s ? QString::fromUtf8(s) : QString();
 }
 
+// 押せるアイコン（Q_OBJECT を使わないので、押された時の処理は関数で受け取る）
+class ClickLabel : public QLabel {
+public:
+	std::function<void()> onClick;
+
+protected:
+	void mousePressEvent(QMouseEvent *e) override
+	{
+		if (e->button() == Qt::LeftButton && onClick)
+			onClick();
+		else
+			QLabel::mousePressEvent(e);
+	}
+};
+
 class OverlayDock : public QWidget {
 public:
 	OverlayDock() : QWidget(nullptr)
@@ -72,11 +103,23 @@ public:
 	}
 
 private:
+	QWidget *page_ = nullptr;
+	QScrollArea *scroll_ = nullptr;
 	QLabel *status_ = nullptr;
 	QPushButton *toggle_ = nullptr;
 	QWidget *membersBox_ = nullptr;
 	QGridLayout *membersGrid_ = nullptr;
 	QWidget *body_ = nullptr;
+	QLabel *locked_ = nullptr;
+	QWidget *displayBox_ = nullptr;
+	QWidget *sceneBox_ = nullptr;
+	QPushButton *connBtn_ = nullptr;
+	QWidget *connBox_ = nullptr;
+	QComboBox *effect_ = nullptr;
+	QSlider *intensity_ = nullptr;
+	bool syncing_ = false;
+	bool displayLoaded_ = false;
+	bool configured_ = false;
 	QPushButton *guideBtn_ = nullptr;
 	QLabel *guide_ = nullptr;
 	QLineEdit *clientId_ = nullptr;
@@ -85,9 +128,28 @@ private:
 	QLabel *message_ = nullptr;
 	QComboBox *scene_ = nullptr;
 
+	// 参加者ごとの絵の枠
+	QGroupBox *pictureBox_ = nullptr;
+	QComboBox *picMode_ = nullptr;
+	QLabel *silentName_ = nullptr;
+	QLabel *talkName_ = nullptr;
+	QPushButton *silentPick_ = nullptr;
+	QPushButton *silentClear_ = nullptr;
+	QPushButton *talkPick_ = nullptr;
+	QPushButton *talkClear_ = nullptr;
+	QString selectedId_;
+	QString selName_;
+	QString selSilent_;
+	QString selTalk_;
+	bool bodyOpen_ = true;
+	QString selMode_ = QStringLiteral("avatar");
+	QString shownPictureId_;
+	QJsonArray lastMembers_;
+
 	struct Slot {
-		QLabel *label = nullptr;
+		ClickLabel *label = nullptr;
 		QString key;
+		QString id;
 	};
 	std::vector<Slot> slots_;
 	QHash<QString, QImage> avatars_;
@@ -105,7 +167,9 @@ private:
 		scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 		outer->addWidget(scroll);
 
+		scroll_ = scroll;
 		auto *page = new QWidget();
+		page_ = page;
 		scroll->setWidget(page);
 		auto *root = new QVBoxLayout(page);
 		root->setContentsMargins(8, 8, 8, 8);
@@ -131,14 +195,123 @@ private:
 		membersGrid_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 		root->addWidget(membersBox_);
 
-		// 畳める部分
+		// 選んだ参加者の絵（参加者を押した時だけ出す）
+		pictureBox_ = new QGroupBox();
+		auto *pb = new QVBoxLayout(pictureBox_);
+		pb->setSpacing(6);
+		auto *pnote = new QLabel(QStringLiteral("参加者の絵を押すと、その人の絵を選べます。もう一度押すと選びを外せます。"));
+		pnote->setWordWrap(true);
+		pnote->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+		pb->addWidget(pnote);
+		pb->addWidget(new QLabel(QStringLiteral("画像の種類")));
+		picMode_ = new QComboBox();
+		picMode_->addItem(QStringLiteral("Discordアイコン"), QStringLiteral("avatar"));
+		picMode_->addItem(QStringLiteral("画像ファイル"), QStringLiteral("files"));
+		pb->addWidget(picMode_);
+		auto addPick = [&](const QString &title, QLabel *&nameLabel, QPushButton *&pick, QPushButton *&clear) {
+			pb->addWidget(new QLabel(title));
+			nameLabel = new QLabel(QStringLiteral("（選んでいません）"));
+			nameLabel->setWordWrap(true);
+			nameLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+			pb->addWidget(nameLabel);
+			auto *row = new QHBoxLayout();
+			pick = new QPushButton(QStringLiteral("選ぶ…"));
+			clear = new QPushButton(QStringLiteral("外す"));
+			row->addWidget(pick);
+			row->addWidget(clear);
+			row->addStretch(1);
+			pb->addLayout(row);
+		};
+		addPick(QStringLiteral("黙っている時の絵"), silentName_, silentPick_, silentClear_);
+		addPick(QStringLiteral("喋っている時の絵（なくても大丈夫です）"), talkName_, talkPick_, talkClear_);
+		pictureBox_->setVisible(false);
+		root->addWidget(pictureBox_);
+
+		// 畳める部分（上段と参加者の並び以外は、すべてここに入れる）
 		body_ = new QWidget();
 		auto *b = new QVBoxLayout(body_);
 		b->setContentsMargins(0, 0, 0, 0);
 		b->setSpacing(6);
 
+		auto hline = []() {
+			auto *l = new QFrame();
+			l->setFrameShape(QFrame::HLine);
+			l->setFrameShadow(QFrame::Sunken);
+			return l;
+		};
+		auto note = [](const QString &text) {
+			auto *l = new QLabel(text);
+			l->setWordWrap(true);
+			l->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+			return l;
+		};
+
+		b->addWidget(hline());
+
+		// 表示の設定（全員共通）
+		locked_ = note(QStringLiteral("つながってから使えます。下の「接続設定」を済ませてください。"));
+		b->addWidget(locked_);
+
+		displayBox_ = new QWidget();
+		auto *d = new QVBoxLayout(displayBox_);
+		d->setContentsMargins(0, 0, 0, 0);
+		d->setSpacing(6);
+		auto *dTitle = new QLabel(QStringLiteral("<b>表示の設定</b>"));
+		d->addWidget(dTitle);
+		d->addWidget(note(QStringLiteral("ここで決めると、全員に同じ設定が使われます。")));
+		auto *form = new QGridLayout();
+		form->setContentsMargins(0, 0, 0, 0);
+		form->setColumnStretch(1, 1);
+		int row = 0;
+		auto addRow = [&](const QString &label, QWidget *w) {
+			auto *l = new QLabel(label);
+			l->setWordWrap(true);
+			form->addWidget(l, row, 0);
+			form->addWidget(w, row, 1);
+			++row;
+		};
+		effect_ = new QComboBox();
+		effect_->addItem(QStringLiteral("なし"), QStringLiteral("none"));
+		effect_->addItem(QStringLiteral("跳ねる"), QStringLiteral("bounce"));
+		effect_->addItem(QStringLiteral("揺れる"), QStringLiteral("shake"));
+		effect_->addItem(QStringLiteral("ポップアップ"), QStringLiteral("pop"));
+		effect_->addItem(QStringLiteral("縁取り"), QStringLiteral("outline"));
+		effect_->addItem(QStringLiteral("光る"), QStringLiteral("glow"));
+		addRow(QStringLiteral("喋っている時のエフェクト"), effect_);
+		intensity_ = new QSlider(Qt::Horizontal);
+		intensity_->setRange(1, 10);
+		intensity_->setPageStep(1);
+		intensity_->setToolTip(QStringLiteral("1が弱く、10が強い"));
+		addRow(QStringLiteral("強度（1:弱い〜10:強い）"), intensity_);
+		d->addLayout(form);
+		b->addWidget(displayBox_);
+
+		// 参加者を並べるシーン
+		sceneBox_ = new QWidget();
+		auto *sc = new QVBoxLayout(sceneBox_);
+		sc->setContentsMargins(0, 0, 0, 0);
+		sc->setSpacing(6);
+		sc->addWidget(hline());
+		sc->addWidget(new QLabel(QStringLiteral("参加者を並べるシーン")));
+		scene_ = new QComboBox();
+		scene_->setPlaceholderText(QStringLiteral("（まだ決まっていません）"));
+		scene_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+		scene_->setMinimumContentsLength(8);
+		sc->addWidget(scene_);
+		sc->addWidget(note(QStringLiteral("変えると、いま並んでいる人は新しいシーンに移ります。")));
+		b->addWidget(sceneBox_);
+
+		// 接続設定（最初の1回だけ使う）
+		b->addWidget(hline());
+		connBtn_ = new QPushButton(QStringLiteral("接続設定 ▸"));
+		b->addWidget(connBtn_);
+		connBox_ = new QWidget();
+		auto *c = new QVBoxLayout(connBox_);
+		c->setContentsMargins(0, 0, 0, 0);
+		c->setSpacing(6);
+
 		guideBtn_ = new QPushButton(QStringLiteral("Discordアプリ登録の案内を見る"));
-		b->addWidget(guideBtn_);
+		c->addWidget(guideBtn_);
 		guide_ = new QLabel(QString::fromUtf8(kGuideHtml));
 		guide_->setTextFormat(Qt::RichText);
 		guide_->setWordWrap(true);
@@ -147,62 +320,50 @@ private:
 		guide_->setMinimumWidth(0);
 		guide_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 		guide_->setVisible(false);
-		b->addWidget(guide_);
+		c->addWidget(guide_);
 
-		auto *line = new QFrame();
-		line->setFrameShape(QFrame::HLine);
-		line->setFrameShadow(QFrame::Sunken);
-		b->addWidget(line);
-
-		b->addWidget(new QLabel(QStringLiteral("Client ID")));
+		c->addWidget(new QLabel(QStringLiteral("Client ID")));
 		clientId_ = new QLineEdit();
 		clientId_->setPlaceholderText(QStringLiteral("数字だけの長い番号"));
-		b->addWidget(clientId_);
-		b->addWidget(new QLabel(QStringLiteral("Client Secret")));
+		c->addWidget(clientId_);
+		c->addWidget(new QLabel(QStringLiteral("Client Secret")));
 		secret_ = new QLineEdit();
 		secret_->setEchoMode(QLineEdit::Password);
-		b->addWidget(secret_);
+		c->addWidget(secret_);
 
 		saved_ = new QLabel();
 		saved_->setWordWrap(true);
 		saved_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-		b->addWidget(saved_);
+		c->addWidget(saved_);
 
 		auto *saveBtn = new QPushButton(QStringLiteral("保存してつなぐ"));
-		b->addWidget(saveBtn);
+		c->addWidget(saveBtn);
 		auto *clearBtn = new QPushButton(QStringLiteral("接続の情報を消す"));
-		b->addWidget(clearBtn);
+		c->addWidget(clearBtn);
 		message_ = new QLabel();
 		message_->setWordWrap(true);
 		message_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 		message_->setVisible(false);
-		b->addWidget(message_);
-
-		auto *line2 = new QFrame();
-		line2->setFrameShape(QFrame::HLine);
-		line2->setFrameShadow(QFrame::Sunken);
-		b->addWidget(line2);
-
-		auto *sceneLabel = new QLabel(QStringLiteral("参加者を並べるシーン"));
-		b->addWidget(sceneLabel);
-		scene_ = new QComboBox();
-		scene_->setPlaceholderText(QStringLiteral("（まだ決まっていません）"));
-		scene_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		scene_->setMinimumContentsLength(8);
-		b->addWidget(scene_);
-		auto *sceneNote = new QLabel(QStringLiteral("変えると、いま並んでいる人は新しいシーンに移ります。"));
-		sceneNote->setWordWrap(true);
-		sceneNote->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-		b->addWidget(sceneNote);
+		c->addWidget(message_);
+		b->addWidget(connBox_);
+		connBox_->setVisible(false);
 
 		root->addWidget(body_);
 		root->addStretch(1);
 
 		// 操作
 		QObject::connect(toggle_, &QPushButton::clicked, this, [this]() { setBodyVisible(!body_->isVisible()); });
+		QObject::connect(connBtn_, &QPushButton::clicked, this, [this]() { setConnVisible(!connBox_->isVisible()); });
 		QObject::connect(guideBtn_, &QPushButton::clicked, this, [this]() { setGuideVisible(!guide_->isVisible()); });
 		QObject::connect(saveBtn, &QPushButton::clicked, this, [this]() { onSave(); });
 		QObject::connect(clearBtn, &QPushButton::clicked, this, [this]() { onClear(); });
+		QObject::connect(picMode_, &QComboBox::currentIndexChanged, this, [this](int) { onPictureChanged(); });
+		QObject::connect(silentPick_, &QPushButton::clicked, this, [this]() { pickFile(selSilent_, QStringLiteral("黙っている時の絵を選んでください")); });
+		QObject::connect(talkPick_, &QPushButton::clicked, this, [this]() { pickFile(selTalk_, QStringLiteral("喋っている時の絵を選んでください")); });
+		QObject::connect(silentClear_, &QPushButton::clicked, this, [this]() { selSilent_.clear(); onPictureChanged(); });
+		QObject::connect(talkClear_, &QPushButton::clicked, this, [this]() { selTalk_.clear(); onPictureChanged(); });
+		QObject::connect(effect_, &QComboBox::currentIndexChanged, this, [this](int) { onDisplayChanged(); });
+		QObject::connect(intensity_, &QSlider::valueChanged, this, [this](int) { onDisplayChanged(); });
 		QObject::connect(scene_, &QComboBox::activated, this, [this](int index) {
 			const QString name = scene_->itemData(index).toString();
 			if (name.isEmpty())
@@ -212,16 +373,182 @@ private:
 		});
 	}
 
+	// 中身に合わせてドックの高さを整える（レイアウト確定後に1回測る）
+	void fitToContent()
+	{
+		QTimer::singleShot(0, this, [this]() {
+			if (!page_ || !scroll_)
+				return;
+			if (page_->layout())
+				page_->layout()->activate();
+			QLayout *lay = page_->layout();
+			const int vw = qMax(1, scroll_->viewport()->width());
+			int contentH = page_->sizeHint().height();
+			if (lay) {
+				// 折り返す文字の高さは、幅が決まらないと分からない
+				contentH = lay->hasHeightForWidth() ? lay->totalHeightForWidth(vw) : lay->sizeHint().height();
+			}
+			QWidget *w = parentWidget();
+			QDockWidget *dock = nullptr;
+			while (w && !(dock = qobject_cast<QDockWidget *>(w)))
+				w = w->parentWidget();
+			if (!dock)
+				return;
+			// 中身の量に依らない余白：ドック全体とスクロール領域の高さの差（タイトル・枠）＋スクロール領域の枠
+			const int chrome = qMax(0, dock->height() - scroll_->height()) + scroll_->frameWidth() * 2;
+			int maxH = 16777215;
+			if (QScreen *scr = dock->screen())
+				maxH = scr->availableGeometry().height();
+			int want = qMin(contentH + chrome, maxH);
+			want = qMax(want, 60);
+			const QByteArray logMsg = QStringLiteral("大きさ調整: %1 contentH=%2 chrome=%3 want=%4 now=%5 viewW=%6 %7")
+							  .arg(bodyOpen_ ? QStringLiteral("開") : QStringLiteral("畳"))
+							  .arg(contentH).arg(chrome).arg(want).arg(dock->height()).arg(vw)
+							  .arg(dock->isFloating() ? QStringLiteral("floating") : QStringLiteral("docked"))
+							  .toUtf8();
+			dvo_log_info(logMsg.constData());
+			if (dock->isFloating()) {
+				dock->resize(dock->width(), want);
+				return;
+			}
+			// 並べて固定した状態：親のメインウィンドウに高さを頼む
+			QWidget *p = dock->parentWidget();
+			QMainWindow *mw = nullptr;
+			while (p && !(mw = qobject_cast<QMainWindow *>(p)))
+				p = p->parentWidget();
+			if (!mw)
+				return;
+			const Qt::DockWidgetArea area = mw->dockWidgetArea(dock);
+			if (area == Qt::TopDockWidgetArea || area == Qt::BottomDockWidgetArea)
+				return; // 上下に置かれた時は高さを決められないので触らない
+			mw->resizeDocks({dock}, {want}, Qt::Vertical);
+		});
+	}
+
+	// ドック全体の畳む／開く（接続設定の開き具合は、そのまま覚えている）
 	void setBodyVisible(bool v)
 	{
+		bodyOpen_ = v;
 		body_->setVisible(v);
+		pictureBox_->setVisible(v && !selectedId_.isEmpty());
 		toggle_->setText(v ? QStringLiteral("畳む") : QStringLiteral("開く"));
+		fitToContent();
+	}
+
+	// 接続設定の枠の出し入れ（ドック全体の畳む／開くとは別）
+	void setConnVisible(bool v)
+	{
+		connBox_->setVisible(v);
+		connBtn_->setText(v ? QStringLiteral("接続設定 ▾") : QStringLiteral("接続設定 ▸"));
+		fitToContent();
 	}
 
 	void setGuideVisible(bool v)
 	{
 		guide_->setVisible(v);
 		guideBtn_->setText(v ? QStringLiteral("案内を閉じる") : QStringLiteral("Discordアプリ登録の案内を見る"));
+		fitToContent();
+	}
+
+	// 変えたらすぐ全員に反映して保存する
+	void onDisplayChanged()
+	{
+		if (syncing_)
+			return;
+		const QByteArray e = effect_->currentData().toString().toUtf8();
+		dvo_set_display(e.constData(), intensity_->value());
+	}
+
+	// 保存してある設定を画面に写す（最初の1回だけ。あとは画面が正）
+	void loadDisplay(const QJsonObject &d)
+	{
+		syncing_ = true;
+		effect_->setCurrentIndex(qMax(0, effect_->findData(d["effect"].toString())));
+		intensity_->setValue(d["intensity"].toInt(5));
+		syncing_ = false;
+	}
+
+	// 絵の枠の中身を、選んだ人の保存値で埋める
+	void fillPicture()
+	{
+		syncing_ = true;
+		picMode_->setCurrentIndex(qMax(0, picMode_->findData(selMode_)));
+		syncing_ = false;
+		showFile(silentName_, silentClear_, selSilent_);
+		showFile(talkName_, talkClear_, selTalk_);
+		const bool files = selMode_ == QStringLiteral("files");
+		silentPick_->setEnabled(files);
+		talkPick_->setEnabled(files);
+		pictureBox_->setTitle(QStringLiteral("%1さんの絵").arg(selName_));
+	}
+
+	void showFile(QLabel *label, QPushButton *clear, const QString &path)
+	{
+		label->setText(path.isEmpty() ? QStringLiteral("（選んでいません）") : QFileInfo(path).fileName());
+		label->setToolTip(path);
+		clear->setEnabled(!path.isEmpty());
+	}
+
+	// 変えたらすぐ保存し、並んでいるソースにも反映する
+	void onPictureChanged()
+	{
+		if (syncing_ || selectedId_.isEmpty())
+			return;
+		selMode_ = picMode_->currentData().toString();
+		fillPicture();
+		dvo_set_member_image(selectedId_.toUtf8().constData(), selMode_.toUtf8().constData(), selSilent_.toUtf8().constData(),
+				     selTalk_.toUtf8().constData());
+	}
+
+	void pickFile(QString &target, const QString &title)
+	{
+		const QString start = target.isEmpty() ? QString() : QFileInfo(target).absolutePath();
+		const QString path = QFileDialog::getOpenFileName(this, title, start,
+								  QStringLiteral("画像 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;すべてのファイル (*.*)"));
+		if (path.isEmpty())
+			return;
+		target = path;
+		onPictureChanged();
+	}
+
+	void selectMember(const QString &id)
+	{
+		selectedId_ = (selectedId_ == id) ? QString() : id;
+		for (Slot &s : slots_)
+			s.key.clear(); // 枠の見た目を描き直す
+		syncPicture();
+	}
+
+	// 選んだ人の様子を、最新の一覧から写す（選んだ直後と、人が抜けた時）
+	void syncPicture()
+	{
+		bool found = false;
+		if (!selectedId_.isEmpty()) {
+			for (const QJsonValue &v : lastMembers_) {
+				const QJsonObject m = v.toObject();
+				if (m["id"].toString() != selectedId_)
+					continue;
+				found = true;
+				if (shownPictureId_ != selectedId_) {
+					selName_ = m["name"].toString();
+					selMode_ = m["image_mode"].toString();
+					selSilent_ = m["img_silent"].toString();
+					selTalk_ = m["img_talk"].toString();
+					shownPictureId_ = selectedId_;
+					fillPicture();
+				}
+				break;
+			}
+		}
+		if (!found) {
+			selectedId_.clear();
+			shownPictureId_.clear();
+		}
+		const bool wasShown = !pictureBox_->isHidden();
+		pictureBox_->setVisible(found && bodyOpen_);
+		updateMembers(lastMembers_);
+		if (wasShown != !pictureBox_->isHidden())
+			fitToContent();
 	}
 
 	void showMessage(const QString &text, bool error)
@@ -241,11 +568,17 @@ private:
 			return;
 		}
 		secret_->clear();
-		showMessage(QStringLiteral("保存しました。Discordにつないでいます。許可の画面が出たら「認証」を押してください。"), false);
+		// うまくいったら接続設定をたたむ（入力途中の欄は消さない）
+		showMessage(QString(), false);
+		setConnVisible(false);
 	}
 
 	void onClear()
 	{
+		if (!configured_) {
+			showMessage(QStringLiteral("消す情報はありません。"), false);
+			return;
+		}
 		QMessageBox box(QMessageBox::Question, QStringLiteral("確認"),
 				QStringLiteral("保存した Client ID と Client Secret を消します。Discordとの接続も止まります。\nよろしいですか？"),
 				QMessageBox::NoButton, this);
@@ -263,8 +596,7 @@ private:
 		clientId_->clear();
 		secret_->clear();
 		showMessage(QStringLiteral("接続の情報を消しました。もう一度つなぐには、入れ直してください。"), false);
-		setBodyVisible(true);
-		setGuideVisible(true);
+		setConnVisible(true);
 	}
 
 	QImage avatarFor(const QString &url)
@@ -281,7 +613,7 @@ private:
 		return img;
 	}
 
-	QPixmap makeIcon(const QImage &img, const QString &name, bool speaking)
+	QPixmap makeIcon(const QImage &img, const QString &name, bool speaking, bool selected)
 	{
 		const qreal dpr = devicePixelRatioF();
 		QPixmap pm(QSize(int(kIconSize * dpr), int(kIconSize * dpr)));
@@ -298,6 +630,14 @@ private:
 			p.setPen(pen);
 			p.setBrush(Qt::NoBrush);
 			p.drawEllipse(QRectF(ring / 2.0 + 0.5, ring / 2.0 + 0.5, kIconSize - ring - 1, kIconSize - ring - 1));
+		}
+		if (selected) {
+			// 選んでいる人の目印（外側の枠）
+			QPen pen(QColor(0xf0, 0xb2, 0x32));
+			pen.setWidth(2);
+			p.setPen(pen);
+			p.setBrush(Qt::NoBrush);
+			p.drawRoundedRect(QRectF(1, 1, kIconSize - 2, kIconSize - 2), 6, 6);
 		}
 		QPainterPath clip;
 		clip.addEllipse(inner);
@@ -323,11 +663,15 @@ private:
 			slots_.pop_back();
 		}
 		while (slots_.size() < size_t(members.size())) {
-			auto *l = new QLabel();
+			auto *l = new ClickLabel();
+			l->setCursor(Qt::PointingHandCursor);
 			l->setFixedSize(kIconSize, kIconSize);
 			const int i = int(slots_.size());
 			membersGrid_->addWidget(l, i / kColumns, i % kColumns);
-			slots_.push_back({l, QString()});
+			Slot slot;
+			slot.label = l;
+			slots_.push_back(slot);
+			l->onClick = [this, i]() { selectMember(slots_[size_t(i)].id); };
 		}
 		for (int i = 0; i < members.size(); ++i) {
 			const QJsonObject m = members[i].toObject();
@@ -335,13 +679,15 @@ private:
 			const QString url = m["avatar_url"].toString();
 			const bool speaking = m["speaking"].toBool();
 			const QImage img = avatarFor(url);
-			const QString key = m["id"].toString() + QLatin1Char('|') + (img.isNull() ? QStringLiteral("0") : QStringLiteral("1")) +
+			const bool selected = !selectedId_.isEmpty() && m["id"].toString() == selectedId_;
+			const QString key = m["id"].toString() + (selected ? QStringLiteral("|sel|") : QStringLiteral("|")) + (img.isNull() ? QStringLiteral("0") : QStringLiteral("1")) +
 					    (speaking ? QStringLiteral("|s") : QStringLiteral("|q")) + name;
 			Slot &s = slots_[size_t(i)];
 			if (s.key == key)
 				continue;
 			s.key = key;
-			s.label->setPixmap(makeIcon(img, name, speaking));
+			s.id = m["id"].toString();
+			s.label->setPixmap(makeIcon(img, name, speaking, selected));
 			s.label->setToolTip(name);
 		}
 		membersBox_->setVisible(!members.isEmpty());
@@ -378,15 +724,25 @@ private:
 		const bool configured = o["configured"].toBool();
 		if (first_) {
 			first_ = false;
-			// 設定が済んでいない時は、畳まずに案内も自動で開く
-			setBodyVisible(!configured);
+			// 設定済みなら接続設定も案内も閉じておく。未設定なら、どちらも自動で開く
+			setBodyVisible(true);
+			setConnVisible(!configured);
 			setGuideVisible(!configured);
+		}
+		configured_ = configured;
+		locked_->setVisible(!configured);
+		displayBox_->setVisible(configured);
+		sceneBox_->setVisible(configured);
+		if (!displayLoaded_) {
+			displayLoaded_ = true;
+			loadDisplay(o["display"].toObject());
 		}
 		const QString savedText = configured ? QStringLiteral("保存してあります。入れ直して「保存してつなぐ」を押すと、上書きします。")
 						     : QStringLiteral("まだ保存されていません。");
 		if (saved_->text() != savedText)
 			saved_->setText(savedText);
-		updateMembers(o["members"].toArray());
+		lastMembers_ = o["members"].toArray();
+		syncPicture();
 		updateScenes(o);
 	}
 };

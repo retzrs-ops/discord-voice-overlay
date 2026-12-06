@@ -30,7 +30,9 @@ pub const LOG_INFO: c_int = 300;
 
 pub const OBS_SOURCE_TYPE_INPUT: c_int = 0;
 pub const OBS_SOURCE_VIDEO: u32 = 1 << 0;
+pub const OBS_SOURCE_CUSTOM_DRAW: u32 = 1 << 3;
 pub const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
+pub const OBS_EFFECT_DEFAULT: c_int = 0;
 pub const OBS_SOURCE_SRGB: u32 = 1 << 15;
 
 pub const OBS_COMBO_TYPE_LIST: c_int = 2;
@@ -155,6 +157,7 @@ extern "C" {
     pub fn obs_source_get_name(source: *const obs_source_t) -> *const c_char;
     pub fn obs_source_get_unversioned_id(source: *const obs_source_t) -> *const c_char;
     pub fn obs_source_get_settings(source: *const obs_source_t) -> *mut obs_data_t;
+    pub fn obs_source_update(source: *mut obs_source_t, settings: *mut obs_data_t);
     pub fn obs_source_get_width(source: *mut obs_source_t) -> u32;
     pub fn obs_source_get_height(source: *mut obs_source_t) -> u32;
     pub fn obs_enum_scenes(enum_proc: unsafe extern "C" fn(*mut c_void, *mut obs_source_t) -> bool, param: *mut c_void);
@@ -191,6 +194,7 @@ extern "C" {
     pub fn gs_blend_function(src: c_int, dest: c_int);
     pub fn gs_effect_create(effect_string: *const c_char, filename: *const c_char, error_string: *mut *mut c_char) -> *mut gs_effect_t;
     pub fn gs_effect_destroy(effect: *mut gs_effect_t);
+    pub fn obs_get_base_effect(effect: c_int) -> *mut gs_effect_t;
     pub fn gs_effect_loop(effect: *mut gs_effect_t, name: *const c_char) -> bool;
     pub fn gs_effect_set_float(param: *mut gs_eparam_t, val: f32);
     pub fn gs_effect_set_int(param: *mut gs_eparam_t, val: c_int);

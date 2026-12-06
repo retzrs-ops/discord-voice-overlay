@@ -161,6 +161,29 @@ unsafe fn clear_all(p: &Plugin) {
     p.save_config();
 }
 
+/// 並んでいる、その人のソースの絵の設定を書き換える（画面スレッドで呼ぶ）
+pub unsafe fn apply_member_images(user_id: &str, mode: ImageMode, silent: &str, talk: &str) {
+    let mut found: Vec<Found> = Vec::new();
+    ffi::obs_enum_scenes(collect_in_scene, &mut found as *mut _ as *mut c_void);
+    for f in &found {
+        if f.user_id != user_id {
+            continue;
+        }
+        let src = ffi::obs_sceneitem_get_source(f.item);
+        if src.is_null() {
+            continue;
+        }
+        let settings = ffi::obs_source_get_settings(src);
+        let set = |k: &std::ffi::CStr, v: &str| ffi::obs_data_set_string(settings, k.as_ptr(), cstring(v).as_ptr());
+        set(source::K_IMAGE_MODE, mode.as_str());
+        set(source::K_IMG_SILENT, silent);
+        set(source::K_IMG_TALK, talk);
+        ffi::obs_source_update(src, settings);
+        ffi::obs_data_release(settings);
+    }
+    release_all(found);
+}
+
 /// 並べるシーンを変える（画面スレッドで呼ぶ）。前のシーンの参加者は片づけて、新しいシーンに並べ直す
 pub unsafe fn change_scene(name: &str) {
     let p = plugin();
@@ -265,13 +288,7 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
     set(source::K_AVATAR_URL, &m.avatar_url(256));
     set(source::K_IMAGE_MODE, cfg.image_mode.as_str());
     set(source::K_IMG_SILENT, &cfg.img_silent);
-    set(source::K_IMG_OPEN, &cfg.img_open);
-    set(source::K_IMG_CLOSED, &cfg.img_closed);
-    set(source::K_MOTION, cfg.motion.as_str());
-    set(source::K_EMPHASIS, cfg.emphasis.as_str());
-    ffi::obs_data_set_int(settings, source::K_EMPHASIS_COLOR.as_ptr(), cfg.emphasis_color as i64);
-    ffi::obs_data_set_int(settings, source::K_EMPHASIS_WIDTH.as_ptr(), cfg.emphasis_width);
-    ffi::obs_data_set_int(settings, source::K_FLAP_SPEED.as_ptr(), cfg.flap_speed);
+    set(source::K_IMG_TALK, &cfg.img_talk);
 
     let name = unique_name(&format!("Discord: {}", m.display_name));
     let src = ffi::obs_source_create(SOURCE_ID.as_ptr(), cstring(&name).as_ptr(), settings, ptr::null_mut());
