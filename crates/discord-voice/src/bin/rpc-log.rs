@@ -25,8 +25,8 @@ fn real_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if store.load()?.is_none() {
-        println!("Discord Developer Portal で作ったアプリの情報を入力してください。");
-        println!("（OAuth2 の Redirects に http://127.0.0.1 を追加しておいてください）");
+        println!("Discord の開発者ページ（Developer Portal）で作ったアプリの情報を入力してください。");
+        println!("（「OAuth2」の「リダイレクト」に http://127.0.0.1 を追加しておいてください）");
         print!("Client ID: ");
         io::stdout().flush()?;
         let mut id = String::new();

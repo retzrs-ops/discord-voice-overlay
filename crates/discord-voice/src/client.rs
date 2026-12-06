@@ -281,7 +281,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             Ok(d) => d,
             Err(Error::Rpc { code, message }) => {
                 let hint = if message.contains("Missing \"redirect_uri\"") {
-                    " → Developer Portal の OAuth2 の Redirects に http://127.0.0.1 が保存されていません"
+                    " → Discord の開発者ページ（Developer Portal）の「OAuth2」の「リダイレクト」に http://127.0.0.1 が保存されていません。「変更を保存」を押したか確かめてください"
                 } else {
                     ""
                 };

@@ -93,7 +93,7 @@ pub extern "C" fn dvo_snapshot_json() -> *const c_char {
         let status = if configured {
             lock(&p.status).clone()
         } else {
-            "最初の設定がまだです。下の案内にそって、設定してください".to_string()
+            "最初の設定がまだです。下の手順にそって、設定してください".to_string()
         };
         let talking = lock(&p.talking).clone();
         let mgr_members = lock(&p.manager).members.clone();

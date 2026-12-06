@@ -59,14 +59,16 @@ const int kColumns = 6;
 const char *kGuideHtml =
 	"<p><b>Discordのアプリ登録のしかた</b>（最初の1回だけ・お金はかかりません）</p>"
 	"<ol>"
-	"<li>ブラウザで <a href=\"https://discord.com/developers/applications\">Discord Developer Portal</a> を開き、Discordのアカウントでログインします。</li>"
-	"<li>右上の <b>New Application</b> を押します。名前は何でもかまいません（例：ボイスオーバーレイ）。規約にチェックして <b>Create</b> を押します。</li>"
-	"<li>左の一覧から <b>OAuth2</b> を押します。</li>"
-	"<li><b>Client ID</b> の <b>Copy</b> を押し、下の「Client ID」の欄に貼り付けます。</li>"
-	"<li><b>Client Secret</b> の <b>Reset Secret</b> を押します。確認が出たら <b>Yes, do it!</b> を押し、表示された文字列を下の「Client Secret」の欄に貼り付けます。"
-	"この文字列は<b>一度しか表示されません</b>。見失ったら、もう一度 <b>Reset Secret</b> を押してください。</li>"
-	"<li>同じ画面の <b>Redirects</b> で <b>Add Redirect</b> を押し、次の文字を入力します。<br><b>http://127.0.0.1</b></li>"
-	"<li><b>Save Changes</b> を<b>必ず押します</b>。押し忘れると、あとで「Missing redirect_uri」というエラーで先に進めません。</li>"
+	"<li>ブラウザで <a href=\"https://discord.com/developers/applications\">Discord の開発者ページ（Developer Portal）</a> を開き、Discordのアカウントでログインします。</li>"
+	"<li>右上の <b>「新しいアプリケーション」（New Application）</b> を押します。名前は何でもかまいません（例：ボイスオーバーレイ）。規約にチェックして <b>「作成」（Create）</b> を押します。</li>"
+	"<li>左の一覧から <b>「OAuth2」</b> を押します。</li>"
+	"<li><b>「クライアントID」（Client ID）</b> の横にある <b>コピーのボタン</b> を押し、下の「Client ID」の欄に貼り付けます。</li>"
+	"<li><b>「クライアントシークレット」（Client Secret）</b> の <b>「秘密をリセット」（Reset Secret）</b> を押します。このために新しく作ったアプリで押してください。ほかで使っているアプリでは押さないでください。"
+	"確認が出たら <b>「実行します！」（Yes, do it!）</b> を押し、表示された文字列を下の「Client Secret」の欄に貼り付けます。"
+	"パスワードの入力を求められたら、Discord のパスワードを入れて「送信」を押します（これは Discord の画面です。このソフトには入れません）。"
+	"この文字列は<b>一度しか表示されません</b>。見失ったら、もう一度 <b>「秘密をリセット」（Reset Secret）</b> を押してください。</li>"
+	"<li>同じ画面の <b>「リダイレクト」（Redirects）</b> で <b>「Redirect を追加」（Add Redirect）</b> を押し、次の文字を入力します。<br><b>http://127.0.0.1</b>。空の欄が増えても気にしなくて大丈夫です。入れるのは1つだけです。</li>"
+	"<li><b>「変更を保存」（Save Changes）</b> を<b>必ず押します</b>。押し忘れると、あとで「Missing redirect_uri」というエラーで先に進めません。</li>"
 	"<li>Discordのデスクトップアプリを起動したまま、下の <b>保存してつなぐ</b> を押します。Discordに許可の画面が出たら <b>認証</b> を押します。</li>"
 	"</ol>";
 
@@ -310,7 +312,7 @@ private:
 		c->setContentsMargins(0, 0, 0, 0);
 		c->setSpacing(6);
 
-		guideBtn_ = new QPushButton(QStringLiteral("Discordアプリ登録の案内を見る"));
+		guideBtn_ = new QPushButton(QStringLiteral("Discordアプリ登録の手順を見る"));
 		c->addWidget(guideBtn_);
 		guide_ = new QLabel(QString::fromUtf8(kGuideHtml));
 		guide_->setTextFormat(Qt::RichText);
@@ -446,7 +448,7 @@ private:
 	void setGuideVisible(bool v)
 	{
 		guide_->setVisible(v);
-		guideBtn_->setText(v ? QStringLiteral("案内を閉じる") : QStringLiteral("Discordアプリ登録の案内を見る"));
+		guideBtn_->setText(v ? QStringLiteral("手順を隠す") : QStringLiteral("Discordアプリ登録の手順を見る"));
 		fitToContent();
 	}
 
@@ -724,7 +726,7 @@ private:
 		const bool configured = o["configured"].toBool();
 		if (first_) {
 			first_ = false;
-			// 設定済みなら接続設定も案内も閉じておく。未設定なら、どちらも自動で開く
+			// 設定済みなら接続設定も手順も閉じておく。未設定なら、どちらも自動で開く
 			setBodyVisible(true);
 			setConnVisible(!configured);
 			setGuideVisible(!configured);
