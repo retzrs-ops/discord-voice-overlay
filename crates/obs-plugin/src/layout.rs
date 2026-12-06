@@ -7,10 +7,8 @@ pub const BOTTOM_MARGIN: f32 = 20.0;
 pub const LEFT_MARGIN: f32 = 20.0;
 /// 絵と絵の間の余白（px）
 pub const GAP: f32 = 10.0;
-/// 絵の高さの上限（画面の高さに対する割合）
-pub const MAX_H_RATIO: f32 = 0.4;
-/// 絵の幅の上限（画面の幅に対する割合）
-pub const MAX_W_RATIO: f32 = 0.3;
+/// 画面の上端からあける余白（px）。これより大きい絵だけ、収まる大きさまで縮める
+pub const TOP_MARGIN: f32 = 20.0;
 
 /// 画面に表示される範囲（左上の位置と幅・高さ）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,10 +60,12 @@ fn find_x(w: f32, y: f32, h: f32, cw: f32, others: &[Rect]) -> Option<f32> {
 }
 
 /// 画面からはみ出した絵（表示の大きさ `w` × `h`）の直し方を決める。
-/// 拡大率は `min(1, 高さの40% ÷ h, 幅の30% ÷ w)` まで縮め、下端を画面の下から20px上に揃え、
-/// 左から順に空いている所へ置く。入りきらなければ、さらに少しずつ縮める。
+/// 画面に入りきる絵は縮めない（拡大率はそのまま）。入りきらない絵だけ、画面に収まるぎりぎりの大きさまで縮める。
+/// 下端を画面の下から20px上に揃え、左から順に空いている所へ置く。他の人と重なって置けなければ、さらに少しずつ縮める。
 pub fn plan(cw: f32, ch: f32, w: f32, h: f32, others: &[Rect]) -> Placement {
-    let mut k = (MAX_H_RATIO * ch / h).min(MAX_W_RATIO * cw / w).min(1.0);
+    let max_h = (ch - BOTTOM_MARGIN - TOP_MARGIN).max(1.0);
+    let max_w = (cw - LEFT_MARGIN * 2.0).max(1.0);
+    let mut k = (max_h / h).min(max_w / w).min(1.0);
     for _ in 0..40 {
         let (sw, sh) = (w * k, h * k);
         let y = (ch - BOTTOM_MARGIN - sh).max(0.0);
@@ -95,15 +95,22 @@ mod tests {
     }
 
     #[test]
-    fn tall_image_is_shrunk_to_fit() {
-        // 高さ 2000 の絵 → 画面の高さの 40% 以下に縮む
+    fn tall_image_is_shrunk_only_as_needed() {
+        // 高さ 2000 の絵 → 画面に収まるぎりぎり（上下の余白を引いた高さ）まで縮む
         let p = plan(CW, CH, 1000.0, 2000.0, &[]);
         let r = Rect { x: p.x, y: p.y, w: 1000.0 * p.k, h: 2000.0 * p.k };
-        assert!(r.h <= CH * 0.4 + 0.01);
-        assert!(r.w <= CW * 0.3 + 0.01);
+        assert!((r.h - (CH - BOTTOM_MARGIN - TOP_MARGIN)).abs() < 0.01);
         assert!(fits(&r, CW, CH));
         assert!((r.bottom() - (CH - BOTTOM_MARGIN)).abs() < 0.01);
         assert_eq!(p.x, LEFT_MARGIN);
+    }
+
+    #[test]
+    fn image_that_fits_keeps_its_size() {
+        // 高さ 900 の絵は画面（1080）に入るので、縮めない
+        let p = plan(CW, CH, 600.0, 900.0, &[]);
+        assert_eq!(p.k, 1.0);
+        assert_eq!(p.y, CH - BOTTOM_MARGIN - 900.0);
     }
 
     #[test]

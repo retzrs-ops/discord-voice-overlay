@@ -478,9 +478,9 @@ private:
 		syncing_ = false;
 		showFile(silentName_, silentClear_, selSilent_);
 		showFile(talkName_, talkClear_, selTalk_);
-		const bool files = selMode_ == QStringLiteral("files");
-		silentPick_->setEnabled(files);
-		talkPick_->setEnabled(files);
+		// 選ぶボタンはいつでも押せる（選ぶと、種類が「画像ファイル」に自動で切り替わる）
+		silentPick_->setEnabled(true);
+		talkPick_->setEnabled(true);
 		pictureBox_->setTitle(QStringLiteral("%1さんの絵").arg(selName_));
 	}
 
@@ -510,6 +510,10 @@ private:
 		if (path.isEmpty())
 			return;
 		target = path;
+		// ファイルを選んだら、種類を「画像ファイル」にする（そのままでは絵が使われないため）
+		syncing_ = true;
+		picMode_->setCurrentIndex(qMax(0, picMode_->findData(QStringLiteral("files"))));
+		syncing_ = false;
 		onPictureChanged();
 	}
 
