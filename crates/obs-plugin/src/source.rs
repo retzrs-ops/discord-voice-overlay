@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::anim::{Animator, Frame};
-use crate::config::{intensity_scale, DisplaySettings, Effect, ImageMode, NameMode};
+use crate::config::{effect_color_linear, emphasis_width, glow_gain, intensity_scale, DisplaySettings, Effect, ImageMode, NameMode};
 use crate::ffi::{self, gs_effect_t, gs_texture_t, obs_data_t, obs_properties_t, obs_source_t};
 use crate::images::{self, Rgba};
 use crate::layout;
@@ -38,6 +38,7 @@ uniform float pad;
 uniform float width;
 uniform int mode;
 uniform float strength;
+uniform float gain;
 uniform float time;
 
 sampler_state def_sampler {
@@ -73,7 +74,7 @@ float4 PSEmphasis(VertInOut vert_in) : TARGET
 		a = 1.0 - smoothstep(width - 0.75, width + 0.75, d);
 	} else if (mode == 2) {
 		float g = saturate(1.0 - d / (width * 1.6));
-		a = g * g * (0.75 + 0.25 * sin(time * 6.0));
+		a = saturate(g * g * (0.75 + 0.25 * sin(time * 6.0)) * gain);
 	}
 	float4 c = color * (a * strength);
 	return img + c * (1.0 - img.a);
@@ -450,7 +451,7 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
         let k = intensity_scale(st.display.intensity);
         if amp > 0.0 {
             match st.display.effect {
-                // 強度は振れ幅・拡大量に比例（5が従来の量）
+                // 強度は振れ幅・拡大量に比例（既定が従来の量）
                 Effect::None | Effect::Outline | Effect::Glow => {}
                 Effect::Bounce => ffi::gs_matrix_translate3f(0.0, -(t * 12.0).sin().abs() * h * 0.06 * k * amp, 0.0),
                 Effect::Shake => {
@@ -477,12 +478,14 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
             let prm = |n: &CStr| ffi::gs_effect_get_param_by_name(custom, n.as_ptr());
             ffi::gs_effect_set_texture_srgb(prm(c"image"), tex.ptr);
             ffi::gs_effect_set_texture(prm(c"dist"), tex.dist);
-            ffi::gs_effect_set_vec4(prm(c"color"), &ffi::Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
+            let [cr, cg, cb] = effect_color_linear(&st.display.effect_color);
+            ffi::gs_effect_set_vec4(prm(c"color"), &ffi::Vec4 { x: cr, y: cg, z: cb, w: 1.0 });
             ffi::gs_effect_set_vec2(prm(c"img_size"), &ffi::Vec2 { x: tex.w as f32, y: tex.h as f32 });
             ffi::gs_effect_set_float(prm(c"pad"), PAD as f32);
-            ffi::gs_effect_set_float(prm(c"width"), k * 6.0);
+            ffi::gs_effect_set_float(prm(c"width"), emphasis_width(st.display.intensity));
             ffi::gs_effect_set_int(prm(c"mode"), if st.display.effect == Effect::Glow { 2 } else { 1 });
-            ffi::gs_effect_set_float(prm(c"strength"), (if st.display.effect == Effect::Glow { amp * (0.5 + 0.1 * st.display.intensity as f32).min(1.0) } else { amp }).clamp(0.0, 1.0));
+            ffi::gs_effect_set_float(prm(c"strength"), amp.clamp(0.0, 1.0));
+            ffi::gs_effect_set_float(prm(c"gain"), if st.display.effect == Effect::Glow { glow_gain(st.display.intensity) } else { 1.0 });
             ffi::gs_effect_set_float(prm(c"time"), t);
             // 余白ぶん左上へずらし、余白込みの四角を描く（ソースの大きさは元の絵のまま）
             ffi::gs_matrix_translate3f(-(PAD as f32), -(PAD as f32), 0.0);

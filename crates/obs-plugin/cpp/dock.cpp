@@ -52,7 +52,7 @@ const char *dvo_save_credentials(const char *id, const char *secret);
 const char *dvo_clear_credentials();
 void dvo_set_scene(const char *name);
 void dvo_log_info(const char *msg);
-void dvo_set_display(const char *effect, int intensity, const char *user_id);
+void dvo_set_display(const char *effect, int intensity, const char *color, const char *user_id);
 void dvo_set_display_mode(const char *mode);
 void dvo_reset_member_display(const char *user_id);
 void dvo_set_icon_size(const char *size, const char *user_id);
@@ -139,6 +139,8 @@ private:
 	QWidget *connBox_ = nullptr;
 	QComboBox *effect_ = nullptr;
 	QSlider *intensity_ = nullptr;
+	QPushButton *effectColor_ = nullptr;
+	QString effectColorVal_ = QStringLiteral("#FFFFFF");
 	QComboBox *iconSize_ = nullptr;
 	QComboBox *nameMode_ = nullptr;
 	QSlider *nameSize_ = nullptr;
@@ -354,10 +356,15 @@ private:
 		effect_->addItem(QStringLiteral("光る"), QStringLiteral("glow"));
 		addRow(QStringLiteral("喋っている時のエフェクト"), effect_);
 		intensity_ = new QSlider(Qt::Horizontal);
-		intensity_->setRange(1, 10);
+		intensity_->setRange(1, 20);
 		intensity_->setPageStep(1);
-		intensity_->setToolTip(QStringLiteral("1が弱く、10が強い"));
-		addRow(QStringLiteral("強度（1:弱い〜10:強い）"), intensity_);
+		intensity_->setToolTip(QStringLiteral("1が弱く、20が強い"));
+		addRow(QStringLiteral("強度（1:弱い〜20:強い）"), intensity_);
+		effectColor_ = new QPushButton();
+		effectColor_->setFixedSize(48, 22);
+		effectColor_->setToolTip(QStringLiteral("縁取り・光るの色です。押すと色を選べます"));
+		addRow(QStringLiteral("強調の色"), effectColor_);
+		paintSwatch(effectColor_, effectColorVal_);
 		iconSize_ = new QComboBox();
 		iconSize_->addItem(QStringLiteral("大"), QStringLiteral("large"));
 		iconSize_->addItem(QStringLiteral("中"), QStringLiteral("medium"));
@@ -533,6 +540,13 @@ private:
 		});
 		for (QComboBox *c : {nameMode_, nameAlign_})
 			QObject::connect(c, &QComboBox::currentIndexChanged, this, [this](int) { onNameChanged(); });
+		QObject::connect(effectColor_, &QPushButton::clicked, this, [this]() {
+			const QColor c = QColorDialog::getColor(QColor(effectColorVal_), this, QStringLiteral("強調の色を選んでください"));
+			if (!c.isValid())
+				return;
+			effectColorVal_ = c.name(QColor::HexRgb).toUpper();
+			onDisplayChanged();
+		});
 		QObject::connect(nameColor_, &QPushButton::clicked, this, [this]() { pickNameColor(nameColorVal_, QStringLiteral("名前の文字の色を選んでください")); });
 		QObject::connect(nameOutlineColor_, &QPushButton::clicked, this, [this]() { pickNameColor(nameOutlineColorVal_, QStringLiteral("ふちどりの色を選んでください")); });
 		QObject::connect(nameOutline_, &QSlider::valueChanged, this, [this](int) { onNameChanged(); });
@@ -687,10 +701,12 @@ private:
 	// 変えたらすぐ反映して保存する
 	void onDisplayChanged()
 	{
+		paintSwatch(effectColor_, effectColorVal_);
 		if (syncing_)
 			return;
 		const QByteArray e = effect_->currentData().toString().toUtf8();
-		dvo_set_display(e.constData(), intensity_->value(), targetId().constData());
+		const QByteArray ec = effectColorVal_.toUtf8();
+		dvo_set_display(e.constData(), intensity_->value(), ec.constData(), targetId().constData());
 	}
 
 	// 色見本ボタンの見た目
@@ -742,7 +758,9 @@ private:
 	{
 		syncing_ = true;
 		effect_->setCurrentIndex(qMax(0, effect_->findData(d["effect"].toString())));
-		intensity_->setValue(d["intensity"].toInt(5));
+		intensity_->setValue(d["intensity"].toInt(10));
+		effectColorVal_ = d["effect_color"].toString(QStringLiteral("#FFFFFF"));
+		paintSwatch(effectColor_, effectColorVal_);
 		iconSize_->setCurrentIndex(qMax(0, iconSize_->findData(d["icon_size"].toString())));
 		nameMode_->setCurrentIndex(qMax(0, nameMode_->findData(d["name_mode"].toString())));
 		nameSize_->setValue(d["name_size"].toInt(15));

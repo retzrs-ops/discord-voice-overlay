@@ -111,6 +111,7 @@ fn display_json(d: &crate::config::DisplaySettings) -> serde_json::Value {
     json!({
         "effect": d.effect.as_str(),
         "intensity": d.intensity,
+        "effect_color": d.effect_color,
         "icon_size": d.icon_size.as_str(),
         "name_mode": d.name_mode.as_str(),
         "name_size": d.name_size,
@@ -308,13 +309,15 @@ pub unsafe extern "C" fn dvo_reset_member_display(user_id: *const c_char) {
 /// 表示の設定を変えて保存する。`user_id` が空なら共通設定、あれば（個別モードの時）その人だけ。
 /// すでに並んでいるソースにも、次の描画から効く
 #[no_mangle]
-pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int, user_id: *const c_char) {
+pub unsafe extern "C" fn dvo_set_display(effect: *const c_char, intensity: c_int, color: *const c_char, user_id: *const c_char) {
     guard("dvo_set_display", || {
         let p = plugin();
         let (effect, intensity) = (Effect::parse(&cstr_to_string(effect)), i64::from(intensity).clamp(MIN_INTENSITY, MAX_INTENSITY));
+        let color = crate::config::normalize_color(&cstr_to_string(color)).unwrap_or_else(|| crate::config::DEFAULT_EFFECT_COLOR.to_string());
         let ok = lock(&p.config).edit_display(target_user(user_id).as_deref(), |d| {
             d.effect = effect;
             d.intensity = intensity;
+            d.effect_color = color;
         });
         if ok {
             p.save_config();

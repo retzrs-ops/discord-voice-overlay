@@ -251,18 +251,52 @@ fn default_name_gap() -> i64 {
 }
 
 pub const MIN_INTENSITY: i64 = 1;
-pub const MAX_INTENSITY: i64 = 10;
-pub const DEFAULT_INTENSITY: i64 = 5;
+pub const MAX_INTENSITY: i64 = 20;
+pub const DEFAULT_INTENSITY: i64 = 10;
 
 fn default_intensity() -> i64 {
     DEFAULT_INTENSITY
 }
 
-/// 強度（1〜10）を、初期値5を1.0とした倍率にする
+/// 読み込んだ強さを範囲内に丸める。数でなければ既定値
+fn lenient_intensity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_i64().map(|x| x.clamp(MIN_INTENSITY, MAX_INTENSITY)).unwrap_or(DEFAULT_INTENSITY))
+}
+
+/// 動き（跳ねる・揺れる・拡大）の強さの倍率。既定値を1.0とし、最大は2.0
 pub fn intensity_scale(intensity: i64) -> f32 {
     intensity.clamp(MIN_INTENSITY, MAX_INTENSITY) as f32 / DEFAULT_INTENSITY as f32
 }
 
+/// 縁取り・光るの幅（px）。強さ1つぶんが2.4px（既定10で24px、最大20で48px）
+pub fn emphasis_width(intensity: i64) -> f32 {
+    intensity.clamp(MIN_INTENSITY, MAX_INTENSITY) as f32 * 2.4
+}
+
+/// 光る時の明るさの倍率（0.5＋強さ×0.05。既定10で1.0、最大20で1.5。シェーダー側で 1 に収める）
+pub fn glow_gain(intensity: i64) -> f32 {
+    0.5 + 0.05 * intensity.clamp(MIN_INTENSITY, MAX_INTENSITY) as f32
+}
+
+pub const DEFAULT_EFFECT_COLOR: &str = "#FFFFFF";
+
+/// "#RRGGBB" を、OBS の描画（sRGB 書き込み）用の線形の色（0〜1）にする。不正なら白
+pub fn effect_color_linear(color: &str) -> [f32; 3] {
+    let h = normalize_color(color).unwrap_or_else(|| DEFAULT_EFFECT_COLOR.to_string());
+    let ch = |i: usize| {
+        let v = u8::from_str_radix(&h[1 + i * 2..3 + i * 2], 16).unwrap_or(255) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    [ch(0), ch(1), ch(2)]
+}
+
+fn default_effect_color() -> String {
+    DEFAULT_EFFECT_COLOR.to_string()
+}
+fn lenient_effect_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    lenient_color(d, DEFAULT_EFFECT_COLOR)
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
@@ -356,9 +390,12 @@ pub struct DisplaySettings {
     /// 喋っている間のエフェクト（1つだけ）
     #[serde(default)]
     pub effect: Effect,
-    /// エフェクトの強さ（1〜10。既定5）
-    #[serde(default = "default_intensity")]
+    /// エフェクトの強さ（1〜20。既定10）
+    #[serde(default = "default_intensity", deserialize_with = "lenient_intensity")]
     pub intensity: i64,
+    /// 縁取り・光るの色（"#RRGGBB"。既定は白）
+    #[serde(default = "default_effect_color", deserialize_with = "lenient_effect_color")]
+    pub effect_color: String,
     /// Discordアイコンの大きさ（大・中・小・そのまま）。知らない値は「そのまま」
     #[serde(default, deserialize_with = "lenient_icon_size")]
     pub icon_size: IconSize,
@@ -399,6 +436,7 @@ impl Default for DisplaySettings {
         Self {
             effect: Effect::default(),
             intensity: DEFAULT_INTENSITY,
+            effect_color: DEFAULT_EFFECT_COLOR.to_string(),
             icon_size: IconSize::default(),
             name_mode: NameMode::default(),
             name_size: DEFAULT_NAME_SIZE,
@@ -652,8 +690,29 @@ mod tests {
         assert_eq!(Effect::parse("bogus"), Effect::None);
         assert_eq!(Effect::parse("pop"), Effect::Pop);
         assert_eq!(Effect::parse(Effect::Glow.as_str()), Effect::Glow);
-        assert_eq!(intensity_scale(5), 1.0);
+        assert_eq!(intensity_scale(10), 1.0);
         assert_eq!(intensity_scale(99), 2.0);
+        assert_eq!(intensity_scale(0), 0.1);
+        assert_eq!((MIN_INTENSITY, MAX_INTENSITY, DEFAULT_INTENSITY), (1, 20, 10));
+        assert!((emphasis_width(10) - 24.0).abs() < 1e-4 && (emphasis_width(20) - 48.0).abs() < 1e-4 && (emphasis_width(99) - 48.0).abs() < 1e-4);
+        assert!((glow_gain(10) - 1.0).abs() < 1e-4 && (glow_gain(20) - 1.5).abs() < 1e-4);
+        // 強さの読み込みは範囲に丸め、数でなければ既定値
+        for (json, want) in [(r#"{"display":{"intensity":7}}"#, 7), (r#"{"display":{"intensity":99}}"#, 20), (r#"{"display":{"intensity":-3}}"#, 1), (r#"{"display":{"intensity":"x"}}"#, 10)] {
+            std::fs::write(&path, json).unwrap();
+            assert_eq!(AppConfig::load(&path).display.intensity, want);
+        }
+        // 強調の色：既定は白、正しい値は大文字にそろえ、不正は既定、古い設定は既定
+        assert_eq!(DisplaySettings::default().effect_color, "#FFFFFF");
+        std::fs::write(&path, r##"{"display":{"effect_color":"#ff8800"}}"##).unwrap();
+        assert_eq!(AppConfig::load(&path).display.effect_color, "#FF8800");
+        for bad in [r##""red""##, r##""#12345""##, "5", "null"] {
+            std::fs::write(&path, format!(r#"{{"display":{{"effect_color":{bad}}}}}"#)).unwrap();
+            assert_eq!(AppConfig::load(&path).display.effect_color, "#FFFFFF");
+        }
+        assert_eq!(effect_color_linear("#FFFFFF"), [1.0, 1.0, 1.0]);
+        assert_eq!(effect_color_linear("#000000"), [0.0, 0.0, 0.0]);
+        assert_eq!(effect_color_linear("bad"), [1.0, 1.0, 1.0]);
+        assert!((effect_color_linear("#808080")[0] - 0.2158).abs() < 1e-3);
         let mut c2 = c.clone();
         c2.display.effect = Effect::Glow;
         c2.members.get_mut("3").unwrap().img_talk = "a.png".into();
