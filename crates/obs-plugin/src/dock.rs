@@ -113,6 +113,7 @@ fn display_json(d: &crate::config::DisplaySettings) -> serde_json::Value {
         "intensity": d.intensity,
         "effect_color": d.effect_color,
         "icon_size": d.icon_size.as_str(),
+        "flip_h": d.flip_h,
         "name_mode": d.name_mode.as_str(),
         "name_size": d.name_size,
         "name_align": d.name_align.as_str(),
@@ -362,6 +363,18 @@ pub unsafe extern "C" fn dvo_set_icon_size(size: *const c_char, user_id: *const 
         if ok {
             p.save_config();
             manager::apply_icon_size(target.as_deref());
+        }
+    });
+}
+
+/// 左右反転を変えて保存する（`user_id` があればその人だけ）。描画は次のフレームから効く
+#[no_mangle]
+pub unsafe extern "C" fn dvo_set_flip(flip: c_int, user_id: *const c_char) {
+    guard("dvo_set_flip", || {
+        let p = plugin();
+        let ok = lock(&p.config).edit_display(target_user(user_id).as_deref(), |d| d.flip_h = flip != 0);
+        if ok {
+            p.save_config();
         }
     });
 }

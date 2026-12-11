@@ -399,6 +399,9 @@ pub struct DisplaySettings {
     /// Discordアイコンの大きさ（大・中・小・そのまま）。知らない値は「そのまま」
     #[serde(default, deserialize_with = "lenient_icon_size")]
     pub icon_size: IconSize,
+    /// アイコンと絵を左右反転する（古い設定は false）
+    #[serde(default)]
+    pub flip_h: bool,
     /// 名前の表示（なし・絵の下・絵の上・自由）
     #[serde(default, deserialize_with = "lenient_enum")]
     pub name_mode: NameMode,
@@ -438,6 +441,7 @@ impl Default for DisplaySettings {
             intensity: DEFAULT_INTENSITY,
             effect_color: DEFAULT_EFFECT_COLOR.to_string(),
             icon_size: IconSize::default(),
+            flip_h: false,
             name_mode: NameMode::default(),
             name_size: DEFAULT_NAME_SIZE,
             name_align: NameAlign::default(),
@@ -610,6 +614,20 @@ mod tests {
         c6.display.name_size = 33;
         c6.save(&path).unwrap();
         assert_eq!(AppConfig::load(&path).display.name_size, 33);
+
+        // 左右反転: 既定 false、古い設定は false、保存して読み直せる、個別設定にも持てる
+        assert!(!DisplaySettings::default().flip_h);
+        std::fs::write(&path, r#"{"display":{"effect":"bounce"}}"#).unwrap();
+        assert!(!AppConfig::load(&path).display.flip_h);
+        let mut cf = AppConfig::default();
+        cf.display.flip_h = true;
+        cf.save(&path).unwrap();
+        assert!(AppConfig::load(&path).display.flip_h);
+        let mut cf2 = AppConfig { display_mode: DisplayMode::Individual, ..Default::default() };
+        cf2.members.entry("9".into()).or_default().display_override = Some(DisplaySettings { flip_h: true, ..Default::default() });
+        cf2.save(&path).unwrap();
+        let l2 = AppConfig::load(&path);
+        assert!(!l2.display.flip_h && l2.effective_display("9").flip_h);
 
         // 壊れていたら空にして、元は残す
         std::fs::write(&path, "{壊れ").unwrap();

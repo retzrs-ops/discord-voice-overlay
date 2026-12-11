@@ -469,6 +469,13 @@ unsafe extern "C" fn video_render(data: *mut c_void, _effect: *mut gs_effect_t) 
             }
         }
 
+        // 左右反転: ソースの枠の中心（x = w/2）で x を反転する。動きの後に掛けるので、動き・縁取り・光るは反転後の絵にそのまま掛かる
+        if st.display.flip_h {
+            ffi::gs_matrix_translate3f(w / 2.0, 0.0, 0.0);
+            ffi::gs_matrix_scale3f(-1.0, 1.0, 1.0);
+            ffi::gs_matrix_translate3f(-w / 2.0, 0.0, 0.0);
+        }
+
         let previous = ffi::gs_framebuffer_srgb_enabled();
         ffi::gs_enable_framebuffer_srgb(true);
         ffi::gs_blend_state_push();

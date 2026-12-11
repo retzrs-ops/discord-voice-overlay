@@ -11,6 +11,7 @@
 #include <QWindow>
 #include <QColor>
 #include <QColorDialog>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QFont>
@@ -56,6 +57,7 @@ void dvo_set_display(const char *effect, int intensity, const char *color, const
 void dvo_set_display_mode(const char *mode);
 void dvo_reset_member_display(const char *user_id);
 void dvo_set_icon_size(const char *size, const char *user_id);
+void dvo_set_flip(int flip, const char *user_id);
 void dvo_set_name(const char *mode, int size, const char *align, int gap, int dx, int dy, const char *color, const char *outlineColor, int outline, const char *user_id);
 void dvo_arrange();
 void dvo_arrange_column();
@@ -142,6 +144,7 @@ private:
 	QPushButton *effectColor_ = nullptr;
 	QString effectColorVal_ = QStringLiteral("#FFFFFF");
 	QComboBox *iconSize_ = nullptr;
+	QCheckBox *flipH_ = nullptr;
 	QComboBox *nameMode_ = nullptr;
 	QSlider *nameSize_ = nullptr;
 	QComboBox *nameAlign_ = nullptr;
@@ -373,6 +376,10 @@ private:
 		iconSize_->setCurrentIndex(3);
 		iconSize_->setToolTip(QStringLiteral("Discordのアイコンの人だけ、大きさがそろいます。画像ファイルの人は変わりません"));
 		addRow(QStringLiteral("アイコンの大きさ"), iconSize_);
+		flipH_ = new QCheckBox(QStringLiteral("左右反転"));
+		flipH_->setToolTip(QStringLiteral("アイコンと絵を左右反対にします"));
+		form->addWidget(flipH_, row, 0, 1, 2);
+		++row;
 		nameMode_ = new QComboBox();
 		nameMode_->addItem(QStringLiteral("なし"), QStringLiteral("none"));
 		nameMode_->addItem(QStringLiteral("絵の下"), QStringLiteral("below"));
@@ -537,6 +544,11 @@ private:
 			if (syncing_)
 				return;
 			dvo_set_icon_size(iconSize_->currentData().toString().toUtf8().constData(), targetId().constData());
+		});
+		QObject::connect(flipH_, &QCheckBox::toggled, this, [this](bool on) {
+			if (syncing_)
+				return;
+			dvo_set_flip(on ? 1 : 0, targetId().constData());
 		});
 		for (QComboBox *c : {nameMode_, nameAlign_})
 			QObject::connect(c, &QComboBox::currentIndexChanged, this, [this](int) { onNameChanged(); });
@@ -762,6 +774,7 @@ private:
 		effectColorVal_ = d["effect_color"].toString(QStringLiteral("#FFFFFF"));
 		paintSwatch(effectColor_, effectColorVal_);
 		iconSize_->setCurrentIndex(qMax(0, iconSize_->findData(d["icon_size"].toString())));
+		flipH_->setChecked(d["flip_h"].toBool(false));
 		nameMode_->setCurrentIndex(qMax(0, nameMode_->findData(d["name_mode"].toString())));
 		nameSize_->setValue(d["name_size"].toInt(15));
 		nameAlign_->setCurrentIndex(qMax(0, nameAlign_->findData(d["name_align"].toString())));

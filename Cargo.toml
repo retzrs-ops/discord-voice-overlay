@@ -4,5 +4,5 @@ members = ["crates/discord-voice", "crates/obs-plugin"]
 
 [workspace.package]
 edition = "2021"
-version = "0.3.15"
+version = "0.3.16"
 license = "GPL-2.0-or-later"
