@@ -13,6 +13,8 @@ pub mod images;
 pub mod layout;
 pub mod outline;
 pub mod persist;
+pub mod profile;
+pub mod usage;
 
 #[cfg(not(test))]
 mod dock;

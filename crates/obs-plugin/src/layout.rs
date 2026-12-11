@@ -180,6 +180,44 @@ pub fn resize_keep_bottom_left(r: &Rect, side: f32) -> Rect {
     Rect { x: r.x, y: r.bottom() - side, w: side, h: side }
 }
 
+/// ソースの元の大きさが変わった時（アイコン⇔キャラ絵の切り替えなど）の、新しい位置・拡大率。
+/// 見た目の高さ（元の高さ × 拡大率）と、左端・下端を保つ。幅は新しい絵の縦横比に従う（sx = sy）。
+/// 旧・新どちらかの大きさが 0、同じ大きさ、拡大率が不正の時は None（何もしない）。`t` は絶対座標
+pub fn rescale_on_source_change(old: (u32, u32), new: (u32, u32), t: &crate::config::Transform) -> Option<crate::config::Transform> {
+    if old.0 == 0 || old.1 == 0 || new.0 == 0 || new.1 == 0 || old == new {
+        return None;
+    }
+    if !(t.sy.is_finite() && t.sy.abs() > 1e-6 && t.x.is_finite() && t.y.is_finite()) {
+        return None;
+    }
+    let shown_h = old.1 as f32 * t.sy.abs();
+    let bottom = t.y + shown_h;
+    let sy = shown_h / new.1 as f32;
+    Some(crate::config::Transform { x: t.x, y: bottom - shown_h, sx: sy, sy })
+}
+
+/// 種類（アイコン⇔キャラ絵）を切り替えた時の、切り替え先の位置・拡大率（絶対座標）。
+/// 切り替え先に保存済み（`saved`）があればそのまま使い、無ければ見た目の高さ・左下を保つ計算で作る
+pub fn switch_kind_transform(
+    saved: Option<&crate::config::Transform>,
+    old: (u32, u32),
+    new: (u32, u32),
+    cur: &crate::config::Transform,
+) -> Option<crate::config::Transform> {
+    if let Some(s) = saved {
+        if crate::persist::is_valid(s) {
+            return Some(*s);
+        }
+    }
+    rescale_on_source_change(old, new, cur)
+}
+
+/// 一辺 `px` の正方形にそろえる（アイコンの大・中・小）。下端と左端は `t` の見た目のまま。`size` は絵の元の大きさ
+pub fn with_icon_px(t: &crate::config::Transform, size: (u32, u32), px: f32) -> crate::config::Transform {
+    let bottom = t.y + size.1 as f32 * t.sy.abs();
+    crate::config::Transform { x: t.x, y: bottom - px, sx: px / size.0 as f32, sy: px / size.1 as f32 }
+}
+
 /// 全員（入った順の表示の大きさ）を、左から右へ下端をそろえて1列に並べ直す。結果は入力と同じ順。
 /// 1列に収まらない（横幅・高さ）時は、全員を同じ倍率でまとめて縮める（`Placement::k` は全員同じ値）
 pub fn plan_row(cw: f32, ch: f32, sizes: &[(f32, f32)]) -> Vec<Placement> {
@@ -227,6 +265,53 @@ pub fn plan_column(cw: f32, ch: f32, sizes: &[(f32, f32)]) -> Vec<Placement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescale_keeps_visual_height_and_bottom() {
+        use crate::config::Transform;
+        // アイコン（256px）を 0.6 倍で表示（高さ153.6、下端 400+153.6）→ 1000x2000 のキャラ絵
+        let t = Transform { x: 50.0, y: 400.0, sx: 0.6, sy: 0.6 };
+        let n = rescale_on_source_change((256, 256), (1000, 2000), &t).unwrap();
+        assert!((n.sy - 0.0768).abs() < 1e-5 && (n.sx - n.sy).abs() < 1e-9);
+        assert!((n.y + 2000.0 * n.sy - 553.6).abs() < 1e-3); // 下端は同じ
+        assert_eq!(n.x, 50.0);
+        // 逆向き（キャラ絵 → アイコン）
+        let b = rescale_on_source_change((1000, 2000), (256, 256), &n).unwrap();
+        assert!((b.sy - 0.6).abs() < 1e-4);
+        assert!((b.y + 256.0 * b.sy - 553.6).abs() < 1e-2);
+    }
+
+    #[test]
+    fn switch_uses_saved_slot_else_computes() {
+        use crate::config::Transform;
+        let cur = Transform { x: 50.0, y: 400.0, sx: 0.6, sy: 0.6 };
+        let saved = Transform { x: 700.0, y: 100.0, sx: 0.3, sy: 0.3 };
+        assert_eq!(switch_kind_transform(Some(&saved), (256, 256), (1000, 2000), &cur), Some(saved));
+        let n = switch_kind_transform(None, (256, 256), (1000, 2000), &cur).unwrap();
+        assert!((n.sy - 0.0768).abs() < 1e-5);
+        // 保存値が不正なら計算に回る
+        let bad = Transform { sx: 0.0, ..saved };
+        assert_eq!(switch_kind_transform(Some(&bad), (256, 256), (1000, 2000), &cur), Some(n));
+    }
+
+    #[test]
+    fn icon_px_keeps_left_bottom() {
+        use crate::config::Transform;
+        let t = Transform { x: 10.0, y: 100.0, sx: 0.5, sy: 0.5 }; // 2000高 → 見た目1000、下端1100
+        let n = with_icon_px(&t, (1000, 2000), 160.0);
+        assert!((n.y + 160.0 - 1100.0).abs() < 1e-3 && (n.sx * 1000.0 - 160.0).abs() < 1e-3 && n.x == 10.0);
+    }
+
+    #[test]
+    fn rescale_ignores_unknown_or_same() {
+        use crate::config::Transform;
+        let t = Transform { x: 0.0, y: 0.0, sx: 1.0, sy: 1.0 };
+        assert!(rescale_on_source_change((0, 0), (100, 100), &t).is_none());
+        assert!(rescale_on_source_change((100, 100), (0, 0), &t).is_none());
+        assert!(rescale_on_source_change((100, 100), (100, 100), &t).is_none());
+        let bad = Transform { sy: 0.0, ..t };
+        assert!(rescale_on_source_change((100, 100), (50, 50), &bad).is_none());
+    }
 
     const CW: f32 = 1920.0;
     const CH: f32 = 1080.0;

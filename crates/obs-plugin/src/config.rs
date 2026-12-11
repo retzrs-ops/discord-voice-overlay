@@ -333,6 +333,11 @@ pub struct MemberConfig {
     pub img_talk: String,
     #[serde(default)]
     pub transform: Option<Transform>,
+    /// 種類ごとの位置・拡大率（切り替えで戻す用。古い設定には無い＝None。古い `transform` はいまの種類の分として扱う）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_avatar: Option<Transform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_files: Option<Transform>,
     /// 表示の幅・高さ（まだ分からない・古い形式なら None）
     #[serde(default, deserialize_with = "lenient_size", skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
@@ -378,8 +383,28 @@ impl Default for MemberConfig {
             img_silent: String::new(),
             img_talk: String::new(),
             transform: None,
+            transform_avatar: None,
+            transform_files: None,
             size: None,
             display_override: None,
+        }
+    }
+}
+
+impl MemberConfig {
+    /// 種類ごとの保存済みの位置・拡大率
+    pub fn slot(&self, k: ImageMode) -> Option<Transform> {
+        match k {
+            ImageMode::Avatar => self.transform_avatar,
+            ImageMode::Files => self.transform_files,
+        }
+    }
+
+    /// 種類ごとの位置・拡大率を書く
+    pub fn set_slot(&mut self, k: ImageMode, t: Transform) {
+        match k {
+            ImageMode::Avatar => self.transform_avatar = Some(t),
+            ImageMode::Files => self.transform_files = Some(t),
         }
     }
 }
@@ -537,6 +562,17 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_member_json_without_slots_loads_and_slots_roundtrip() {
+        let m: MemberConfig = serde_json::from_str(r#"{"image_mode":"files","transform":{"x":1.0,"y":2.0,"sx":0.5,"sy":0.5}}"#).unwrap();
+        assert!(m.transform_avatar.is_none() && m.transform_files.is_none());
+        let mut m = m;
+        m.set_slot(ImageMode::Avatar, Transform { x: 3.0, y: 4.0, sx: 2.0, sy: 2.0 });
+        let back: MemberConfig = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(back.slot(ImageMode::Avatar).unwrap().sx, 2.0);
+        assert!(back.slot(ImageMode::Files).is_none());
+    }
 
     #[test]
     fn roundtrip_and_defaults() {

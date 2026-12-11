@@ -90,6 +90,14 @@ enum Avatar {
 
 static AVATARS: Mutex<Option<HashMap<String, Avatar>>> = Mutex::new(None);
 
+/// アイコンの置き場に残す数の上限
+const AVATAR_CACHE_MAX: usize = 64;
+
+/// いま置き場にあるアイコンの数（使用状況のログ用）
+pub fn avatar_cache_len() -> usize {
+    lock(&AVATARS).as_ref().map_or(0, |m| m.len())
+}
+
 // ---- シーン一覧 ----
 
 unsafe extern "C" fn collect_scene_name(param: *mut c_void, scene_src: *mut ffi::obs_source_t) -> bool {
@@ -203,6 +211,10 @@ pub unsafe extern "C" fn dvo_avatar_rgba(url: *const c_char, w: *mut c_int, h: *
             }
             Some(_) => std::ptr::null(),
             None => {
+                // 入れ替わる人が多くても増え続けないよう、上限を超えたら取り終わった分を捨てる（必要なら取り直す）
+                if map.len() >= AVATAR_CACHE_MAX {
+                    map.retain(|_, a| matches!(a, Avatar::Loading));
+                }
                 map.insert(url.clone(), Avatar::Loading);
                 std::thread::spawn(move || {
                     let r = images::fetch_avatar(&url);
@@ -416,5 +428,76 @@ pub unsafe extern "C" fn dvo_set_member_image(user_id: *const c_char, mode: *con
         }
         p.save_config();
         manager::apply_member_images(&id, mode, &silent, &talk);
+    });
+}
+
+// ---- プロファイル（保存・開く・初期化）----
+
+fn path_arg(p: *const c_char) -> std::path::PathBuf {
+    std::path::PathBuf::from(unsafe { cstr_to_string(p) })
+}
+
+/// いまの設定を、プロファイルのファイルに書き出す。うまくいけば空の文字、だめなら理由の文を返す
+#[no_mangle]
+pub unsafe extern "C" fn dvo_profile_save(path: *const c_char) -> *const c_char {
+    guard("dvo_profile_save", || {
+        let path = path_arg(path);
+        let p = plugin();
+        // 動かした直後の位置も入るように、いまの位置・大きさを設定へ写してから書く
+        manager::poll_transforms(std::ptr::null_mut());
+        let profile = crate::profile::Profile::from_config(&lock(&p.config));
+        match profile.save(&path) {
+            Ok(()) => {
+                log_info("プロファイルを保存しました");
+                keep(&MESSAGE, "")
+            }
+            Err(e) => keep(&MESSAGE, &format!("保存できませんでした（{e}）")),
+        }
+    })
+    .unwrap_or(c"内部のエラーで保存できませんでした".as_ptr())
+}
+
+/// プロファイルのファイルが読めるかだけを調べる（何も変えない）。読めれば空の文字、だめなら理由の文
+#[no_mangle]
+pub unsafe extern "C" fn dvo_profile_check(path: *const c_char) -> *const c_char {
+    guard("dvo_profile_check", || match crate::profile::Profile::load(&path_arg(path)) {
+        Ok(_) => keep(&MESSAGE, ""),
+        Err(e) => keep(&MESSAGE, &e.message()),
+    })
+    .unwrap_or(c"このファイルは読み込めません".as_ptr())
+}
+
+/// プロファイルを読み込み、設定を置き換えて即反映・保存する。結果は JSON（`{"ok":真偽,"message":"知らせる文"}`）
+#[no_mangle]
+pub unsafe extern "C" fn dvo_profile_import(path: *const c_char) -> *const c_char {
+    guard("dvo_profile_import", || {
+        let profile = match crate::profile::Profile::load(&path_arg(path)) {
+            Ok(p) => p,
+            Err(e) => return keep(&MESSAGE, &json!({"ok": false, "message": e.message()}).to_string()),
+        };
+        let p = plugin();
+        let missing = profile.apply_to(&mut lock(&p.config), |f| std::path::Path::new(f).is_file());
+        p.save_config();
+        manager::apply_profile_to_live(false);
+        log_info("プロファイルを読み込みました");
+        let msg = if missing > 0 {
+            format!("設定を読み込みました。\n見つからない絵があります（{missing}人）。その人は、Discordのアイコンに戻しました。")
+        } else {
+            "設定を読み込みました。".to_string()
+        };
+        keep(&MESSAGE, &json!({"ok": true, "message": msg}).to_string())
+    })
+    .unwrap_or(c"{\"ok\":false,\"message\":\"内部のエラーで読み込めませんでした\"}".as_ptr())
+}
+
+/// 初期化：表示設定・個別設定・位置と大きさ・絵の指定を初期の状態に戻して即反映・保存する（接続の情報には触れない）
+#[no_mangle]
+pub extern "C" fn dvo_profile_reset() {
+    guard("dvo_profile_reset", || {
+        let p = plugin();
+        crate::profile::reset_config(&mut lock(&p.config));
+        p.save_config();
+        unsafe { manager::apply_profile_to_live(true) };
+        log_info("設定を初期の状態に戻しました");
     });
 }

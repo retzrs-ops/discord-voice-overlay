@@ -63,6 +63,10 @@ void dvo_arrange();
 void dvo_arrange_column();
 void dvo_bring_inside();
 void dvo_set_member_image(const char *user_id, const char *mode, const char *silent, const char *talk);
+const char *dvo_profile_save(const char *path);
+const char *dvo_profile_check(const char *path);
+const char *dvo_profile_import(const char *path);
+void dvo_profile_reset();
 }
 
 namespace {
@@ -165,6 +169,9 @@ private:
 	int gapVal_ = 4;
 	int dxVal_ = 0;
 	int dyVal_ = 0;
+	QPushButton *profSave_ = nullptr;
+	QPushButton *profOpen_ = nullptr;
+	QPushButton *profReset_ = nullptr;
 	QPushButton *arrange_ = nullptr;
 	QPushButton *arrangeColumn_ = nullptr;
 	QPushButton *bringInside_ = nullptr;
@@ -469,6 +476,21 @@ private:
 		sc->addWidget(note(QStringLiteral("変えると、いま並んでいる人は新しいシーンに移ります。")));
 		b->addWidget(sceneBox_);
 
+		// プロファイル（設定一式の保存・開く・初期化）
+		b->addWidget(hline());
+		b->addWidget(new QLabel(QStringLiteral("プロファイル")));
+		auto *profRow = new QHBoxLayout();
+		profSave_ = new QPushButton(QStringLiteral("保存…"));
+		profSave_->setToolTip(QStringLiteral("いまの表示の設定・個別の設定・位置と大きさ・絵の指定を、ファイルに保存します（接続の情報は入りません）"));
+		profOpen_ = new QPushButton(QStringLiteral("開く…"));
+		profOpen_->setToolTip(QStringLiteral("保存したファイルを開いて、設定をそっくり置き換えます"));
+		profReset_ = new QPushButton(QStringLiteral("初期化"));
+		profReset_->setToolTip(QStringLiteral("設定を、はじめの状態に戻します（接続の情報は消えません）"));
+		profRow->addWidget(profSave_);
+		profRow->addWidget(profOpen_);
+		profRow->addWidget(profReset_);
+		b->addLayout(profRow);
+
 		// 接続設定（最初の1回だけ使う）
 		b->addWidget(hline());
 		connBtn_ = new QPushButton(QStringLiteral("接続設定 ▸"));
@@ -566,6 +588,9 @@ private:
 		QObject::connect(nameGap_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) gapVal_ = v; onNameChanged(); });
 		QObject::connect(nameDx_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) dxVal_ = v; onNameChanged(); });
 		QObject::connect(nameDy_, &QSlider::valueChanged, this, [this](int v) { if (!syncing_) dyVal_ = v; onNameChanged(); });
+		QObject::connect(profSave_, &QPushButton::clicked, this, [this]() { onProfileSave(); });
+		QObject::connect(profOpen_, &QPushButton::clicked, this, [this]() { onProfileOpen(); });
+		QObject::connect(profReset_, &QPushButton::clicked, this, [this]() { onProfileReset(); });
 		QObject::connect(arrange_, &QPushButton::clicked, this, []() { dvo_arrange(); });
 		QObject::connect(arrangeColumn_, &QPushButton::clicked, this, []() { dvo_arrange_column(); });
 		QObject::connect(bringInside_, &QPushButton::clicked, this, []() { dvo_bring_inside(); });
@@ -901,6 +926,71 @@ private:
 		setConnVisible(false);
 	}
 
+	// 「はい」「いいえ」の確認（既定は「いいえ」）
+	bool confirm(const QString &text, const QString &yesText)
+	{
+		QMessageBox box(QMessageBox::Question, QStringLiteral("確認"), text, QMessageBox::NoButton, this);
+		QPushButton *yes = box.addButton(yesText, QMessageBox::AcceptRole);
+		QPushButton *no = box.addButton(QStringLiteral("やめる"), QMessageBox::RejectRole);
+		box.setDefaultButton(no);
+		box.exec();
+		return box.clickedButton() == yes;
+	}
+
+	// 設定が丸ごと変わった後に、ドックの表示も読み直す
+	void reloadAfterProfile()
+	{
+		displayLoaded_ = false;
+		shownDisplayKey_.clear();
+		refresh();
+	}
+
+	void onProfileSave()
+	{
+		const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("設定を保存"), QStringLiteral("ボイスオーバーレイ設定.dvoprofile.json"),
+								  QStringLiteral("ボイスオーバーレイの設定 (*.dvoprofile.json);;すべてのファイル (*.*)"));
+		if (path.isEmpty())
+			return;
+		const QString err = fromUtf8(dvo_profile_save(path.toUtf8().constData()));
+		if (!err.isEmpty())
+			QMessageBox::warning(this, QStringLiteral("保存できません"), err);
+		else
+			QMessageBox::information(this, QStringLiteral("保存しました"), QStringLiteral("設定を保存しました。"));
+	}
+
+	void onProfileOpen()
+	{
+		const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("設定を開く"), QString(),
+								  QStringLiteral("ボイスオーバーレイの設定 (*.json);;すべてのファイル (*.*)"));
+		if (path.isEmpty())
+			return;
+		const QByteArray p = path.toUtf8();
+		const QString err = fromUtf8(dvo_profile_check(p.constData()));
+		if (!err.isEmpty()) {
+			QMessageBox::warning(this, QStringLiteral("開けません"), err);
+			return;
+		}
+		if (!confirm(QStringLiteral("いまの設定を置き換えます。よろしいですか？"), QStringLiteral("置き換える")))
+			return;
+		const QJsonObject r = QJsonDocument::fromJson(QByteArray(dvo_profile_import(p.constData()))).object();
+		const QString msg = r["message"].toString();
+		if (r["ok"].toBool()) {
+			reloadAfterProfile();
+			QMessageBox::information(this, QStringLiteral("読み込みました"), msg);
+		} else {
+			QMessageBox::warning(this, QStringLiteral("開けません"), msg.isEmpty() ? QStringLiteral("このファイルは読み込めません") : msg);
+		}
+	}
+
+	void onProfileReset()
+	{
+		if (!confirm(QStringLiteral("表示設定・個別設定・位置と大きさ・絵の指定を、すべて初期の状態に戻します。接続の情報は消えません。よろしいですか？"),
+			     QStringLiteral("初期に戻す")))
+			return;
+		dvo_profile_reset();
+		reloadAfterProfile();
+	}
+
 	void onClear()
 	{
 		if (!configured_) {
@@ -932,6 +1022,9 @@ private:
 		auto it = avatars_.find(url);
 		if (it != avatars_.end())
 			return it.value();
+		// 入れ替わる人が多くても増え続けないよう、上限を超えたら捨てて取り直す
+		if (avatars_.size() >= 64)
+			avatars_.clear();
 		int w = 0, h = 0;
 		const unsigned char *p = dvo_avatar_rgba(url.toUtf8().constData(), &w, &h);
 		if (!p || w <= 0 || h <= 0)

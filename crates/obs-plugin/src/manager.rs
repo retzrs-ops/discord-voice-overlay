@@ -336,6 +336,10 @@ unsafe fn remember_transform(p: &Plugin, f: &Found, overwrite: bool) {
     let now = read_transform(f);
     let src = ffi::obs_sceneitem_get_source(f.item);
     let loading = src.is_null() || ffi::obs_source_get_width(src) == 0 || ffi::obs_source_get_height(src) == 0;
+    let kind = tracked_kind(&f.user_id);
+    // display_size は obs_source_get_width（＝ソースの状態の鍵を取る）を呼ぶので、設定の鍵を持つ前に済ませる。
+    // 描画スレッドの video_tick は「ソースの状態の鍵 → 設定の鍵」の順に取るため、逆順で取ると固まる
+    let size = display_size(src, &now);
     let mut c = lock(&p.config);
     let e = c.members.entry(f.user_id.clone()).or_default();
     if e.transform.is_some() && (!overwrite || loading) {
@@ -343,7 +347,10 @@ unsafe fn remember_transform(p: &Plugin, f: &Found, overwrite: bool) {
     }
     if persist::is_valid(&now) {
         e.transform = Some(now);
-        if let Some(sz) = display_size(src, &now) {
+        if let Some(k) = kind {
+            e.set_slot(k, now);
+        }
+        if let Some(sz) = size {
             e.size = Some(sz);
         }
     }
@@ -383,26 +390,39 @@ pub unsafe extern "C" fn poll_transforms(_param: *mut c_void) {
             return;
         }
         let found = items_in_all_scenes();
+        // OBS の関数（obs_source_get_width など。ソースの状態の鍵を取る）は、設定の鍵を持つ前にすべて呼んで集めておく。
+        // 設定の鍵を持ったまま呼ぶと、描画スレッドの video_tick（状態の鍵 → 設定の鍵の順）と鍵の取り合いで固まる
+        let mut samples: Vec<(String, Transform, Option<Size>, Option<ImageMode>)> = Vec::new();
+        for f in &found {
+            if f.user_id.is_empty() {
+                continue;
+            }
+            let src = ffi::obs_sceneitem_get_source(f.item);
+            if src.is_null() || ffi::obs_source_get_width(src) == 0 {
+                continue;
+            }
+            let now = read_transform(f);
+            if !persist::is_valid(&now) {
+                continue;
+            }
+            samples.push((f.user_id.clone(), now, display_size(src, &now), tracked_kind(&f.user_id)));
+        }
+        release_all(found);
         let mut any = false;
         {
             let mut c = lock(&p.config);
-            for f in &found {
-                if f.user_id.is_empty() {
-                    continue;
-                }
-                let src = ffi::obs_sceneitem_get_source(f.item);
-                if src.is_null() || ffi::obs_source_get_width(src) == 0 {
-                    continue;
-                }
-                let now = read_transform(f);
-                if !persist::is_valid(&now) {
-                    continue;
-                }
-                let size = display_size(src, &now);
-                let e = c.members.entry(f.user_id.clone()).or_default();
+            for (user_id, now, size, kind) in samples {
+                let e = c.members.entry(user_id).or_default();
                 if persist::differs(e.transform.as_ref(), &now) {
                     e.transform = Some(now);
                     any = true;
+                }
+                // 種類の切り替え待ち（設定の種類と置いてある絵の種類が違う間）は、種類ごとの分を書かない
+                if let Some(k) = kind.filter(|k| *k == e.image_mode) {
+                    if persist::differs(e.slot(k).as_ref(), &now) {
+                        e.set_slot(k, now);
+                        any = true;
+                    }
                 }
                 if size.is_some() && !same_size(e.size.as_ref(), size.as_ref()) {
                     e.size = size;
@@ -410,7 +430,6 @@ pub unsafe extern "C" fn poll_transforms(_param: *mut c_void) {
                 }
             }
         }
-        release_all(found);
         let mut d = lock(&DEBOUNCE);
         let t = Instant::now();
         if any {
@@ -422,18 +441,48 @@ pub unsafe extern "C" fn poll_transforms(_param: *mut c_void) {
     });
 }
 
+/// 使用状況を OBS のログに1行出す（5分ごと。メモリ・ハンドル・スレッドの増え方を後から見るため）
+fn log_usage() {
+    let p = plugin();
+    let participants = lock(&p.manager).members.len();
+    let held = retained_count() + crate::dock::avatar_cache_len();
+    let u = crate::usage::sample(participants, held);
+    log_info(&crate::usage::format_line(&u));
+}
+
 /// 調べる用の裏スレッド（約1秒ごとに画面スレッドへ仕事を頼むだけ）。OBSを閉じる時に止めて待つ
 static POLLER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// 画面スレッドに頼んだ poll_transforms がまだ済んでいない
+static POLL_QUEUED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "C" fn poll_task(param: *mut c_void) {
+    POLL_QUEUED.store(false, Ordering::SeqCst);
+    poll_transforms(param);
+}
+
+/// 保持している項目の数（試験の目安用。増え続けていないかをログで見る）
+pub fn retained_count() -> usize {
+    let p = plugin();
+    lock(&CHECKED).len() + lock(&KINDS).len() + lock(&PENDING).len() + lock(&p.talking).len() + lock(&p.queue).len() + lock(&p.config).members.len()
+}
 
 pub fn start_poller() {
     let h = std::thread::spawn(|| {
         let mut waited = 0;
+        let mut usage_log = crate::usage::Throttle::new(crate::usage::LOG_INTERVAL);
         while plugin().alive.load(Ordering::SeqCst) {
+            if usage_log.due(Instant::now()) {
+                log_usage();
+            }
             std::thread::sleep(Duration::from_millis(100));
             waited += 100;
             if waited >= POLL_INTERVAL_MS {
                 waited = 0;
-                unsafe { ffi::obs_queue_task(ffi::OBS_TASK_UI, poll_transforms, ptr::null_mut(), false) };
+                // 前の仕事がまだ終わっていない間（画面スレッドが忙しい間）は、積み増さない
+                if !POLL_QUEUED.swap(true, Ordering::SeqCst) {
+                    unsafe { ffi::obs_queue_task(ffi::OBS_TASK_UI, poll_task, ptr::null_mut(), false) };
+                }
             }
         }
     });
@@ -451,6 +500,7 @@ pub fn stop_poller() {
 unsafe fn clear_all(p: &Plugin, overwrite: bool) {
     let found = items_in_all_scenes();
     lock(&CHECKED).clear();
+    lock(&KINDS).clear();
     lock(&PENDING).clear();
     if found.is_empty() {
         return;
@@ -484,6 +534,56 @@ pub unsafe fn apply_member_images(user_id: &str, mode: ImageMode, silent: &str, 
         ffi::obs_data_release(settings);
     }
     release_all(found);
+}
+
+/// プロファイルを読み込んだ・初期化した直後に、設定の中身を並んでいる人たちへ反映する（画面スレッドで呼ぶ）。
+/// 絵の設定を書き直し、種類ごとの位置と大きさを置く。保存した位置が無い人は、`reset` なら新しい人と同じく
+/// 入った順の初期配置にし、そうでなければいまの場所のままにする
+pub unsafe fn apply_profile_to_live(reset: bool) {
+    let p = plugin();
+    let live: Vec<(String, String)> = lock(&p.manager).members.iter().map(|m| (m.user_id.clone(), m.display_name.clone())).collect();
+    let cfgs: Vec<(String, crate::config::MemberConfig)> = {
+        let mut c = lock(&p.config);
+        live.iter()
+            .map(|(id, name)| {
+                let e = c.members.entry(id.clone()).or_default();
+                e.display_name = name.clone();
+                (id.clone(), e.clone())
+            })
+            .collect()
+    };
+    for (id, m) in &cfgs {
+        apply_member_images(id, m.image_mode, &m.img_silent, &m.img_talk);
+    }
+    relayout(|found, _cw, ch, moved| {
+        for f in found {
+            let Some((_, m)) = cfgs.iter().find(|(id, _)| *id == f.user_id) else { continue };
+            let saved = m.slot(m.image_mode).or(m.transform).filter(persist::is_valid);
+            let want = match saved {
+                Some(t) => t,
+                None if reset => {
+                    // 新しい人と同じ（まず左下に置き、絵の大きさが分かったら入った順の場所へ）
+                    lock(&PENDING).retain(|u| *u != f.user_id);
+                    lock(&PENDING).push(f.user_id.clone());
+                    let s = if m.image_mode == ImageMode::Avatar { 0.6 } else { 1.0 };
+                    Transform { x: layout::LEFT_MARGIN, y: (ch - layout::BOTTOM_MARGIN - 200.0 * s).max(0.0), sx: s, sy: s }
+                }
+                None => continue,
+            };
+            if saved.is_some() {
+                lock(&PENDING).retain(|u| *u != f.user_id);
+            }
+            // 絵の種類の切り替えと取り違えて、大きさを直されないようにする
+            lock(&CHECKED).retain(|(u, _)| *u != f.user_id);
+            set_tracked_kind(&f.user_id, m.image_mode);
+            write_transform(f.item, f.group, &want);
+            moved.push((f.item, want));
+        }
+    });
+    if reset {
+        check_layout(ptr::null_mut());
+    }
+    p.save_config();
 }
 
 /// 並べるシーンを変える（画面スレッドで呼ぶ）。前のシーンの参加者は片づけて、新しいシーンに並べ直す
@@ -572,6 +672,11 @@ unsafe fn sync(p: &Plugin) {
         for f in &to_remove {
             remember_transform(p, f, true);
             lock(&PENDING).retain(|u| *u != f.user_id);
+            if !members.iter().any(|m| m.user_id == f.user_id) {
+                // 抜けた人の「大きさ・種類の覚え」を残さない（人が入れ替わるたびに増えるのを防ぐ）
+                lock(&CHECKED).retain(|(u, _)| *u != f.user_id);
+                lock(&KINDS).retain(|(u, _)| *u != f.user_id);
+            }
             remove_participant(f);
             changed = true;
         }
@@ -683,6 +788,7 @@ unsafe fn add_member(p: &Plugin, scene_src: *mut obs_source_t, scene: *mut obs_s
         Transform { x: layout::LEFT_MARGIN, y: (h - layout::BOTTOM_MARGIN - 200.0 * s).max(0.0), sx: s, sy: s }
     });
     lock(&CHECKED).retain(|(u, _)| *u != m.user_id);
+    lock(&KINDS).retain(|(u, _)| *u != m.user_id);
     write_transform(item, find_group(scene), &t);
     log_info(&format!("「{name}」を追加しました"));
     // obs_scene_add が返す項目は参照を増やしていない（呼び出し側で必要なら addref する）
@@ -832,6 +938,22 @@ static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 参加者ごとに、最後に枠内かどうかを調べた時の絵の大きさ（同じ大きさのうちは繰り返さない）
 static CHECKED: Mutex<Vec<(String, (u32, u32))>> = Mutex::new(Vec::new());
 
+/// 参加者ごとに、いま置いてある絵がどの種類（アイコン／キャラ絵）の分か。
+/// 種類を切り替えた直後は、絵が読み込まれて大きさが変わるまで古い種類のままにして、位置を取り違えて保存しない
+static KINDS: Mutex<Vec<(String, ImageMode)>> = Mutex::new(Vec::new());
+
+fn tracked_kind(uid: &str) -> Option<ImageMode> {
+    lock(&KINDS).iter().find(|(u, _)| u == uid).map(|(_, k)| *k)
+}
+
+fn set_tracked_kind(uid: &str, k: ImageMode) {
+    let mut v = lock(&KINDS);
+    match v.iter_mut().find(|(u, _)| u == uid) {
+        Some((_, x)) => *x = k,
+        None => v.push((uid.to_string(), k)),
+    }
+}
+
 /// 絵の大きさが決まった・変わった時に、画面スレッドで呼ぶ（source.rs から予約される）。
 /// 保存のない新しい人だけを入った順の場所に置く。それ以外の人（保存済み・置き済み）には触らない。
 pub unsafe extern "C" fn check_layout(_param: *mut c_void) {
@@ -876,6 +998,16 @@ unsafe fn fix_layout(found: &[Found], cw: f32, ch: f32) {
         .map(|(f, t)| match moved.iter().find(|(i, _)| *i == f.item) { Some((_, w)) => (f, *w), None => (f, t) })
         .collect();
     restore_all(&keep);
+    // 直した人の位置・大きさを保存に反映する
+    if !moved.is_empty() {
+        let p = plugin();
+        for f in found {
+            if moved.iter().any(|(i, _)| *i == f.item) {
+                remember_transform(p, f, true);
+            }
+        }
+        p.save_config();
+    }
 }
 
 /// 保存済みの位置が無い新しい人を、入った順に「いちばん右の人の右隣」へ置く。
@@ -925,4 +1057,65 @@ unsafe fn place_pending(found: &[Found], cw: f32, ch: f32, moved: &mut Vec<(*mut
 /// 保存済みの人・すでに置かれている人の位置や大きさは、ここでは一切変えない
 unsafe fn fix_layout_inner(found: &[Found], cw: f32, ch: f32, moved: &mut Vec<(*mut obs_sceneitem_t, Transform)>) {
     place_pending(found, cw, ch, moved);
+    rescale_switched(found, moved);
+}
+
+/// 絵の元の大きさが変わった人（アイコン⇔キャラ絵の切り替えなど）の拡大率を直して、見た目の大きさを保つ。
+/// 前の大きさが分かっている人だけ（初回・起動直後は大きさを覚えるだけで触らない）。
+/// アイコンの大きさ（大・中・小）が決まっている人は、その大きさを優先する。左端と下端は保つ
+unsafe fn rescale_switched(found: &[Found], moved: &mut Vec<(*mut obs_sceneitem_t, Transform)>) {
+    for f in found {
+        if f.user_id.is_empty() || lock(&PENDING).iter().any(|u| *u == f.user_id) {
+            continue;
+        }
+        let src = ffi::obs_sceneitem_get_source(f.item);
+        if src.is_null() {
+            continue;
+        }
+        let size = (ffi::obs_source_get_width(src), ffi::obs_source_get_height(src));
+        if size.0 == 0 || size.1 == 0 {
+            continue;
+        }
+        let old = {
+            let mut checked = lock(&CHECKED);
+            match checked.iter_mut().find(|(u, _)| *u == f.user_id) {
+                Some((_, s)) => std::mem::replace(s, size),
+                None => {
+                    checked.push((f.user_id.clone(), size));
+                    drop(checked);
+                    if tracked_kind(&f.user_id).is_none() {
+                        let k = lock(&plugin().config).members.get(&f.user_id).map_or(ImageMode::Avatar, |m| m.image_mode);
+                        set_tracked_kind(&f.user_id, k);
+                    }
+                    continue;
+                }
+            }
+        };
+        if moved.iter().any(|(i, _)| *i == f.item) {
+            continue;
+        }
+        let cur = read_transform(f);
+        let (cfg_kind, saved_new) = {
+            let c = lock(&plugin().config);
+            let k = c.members.get(&f.user_id).map_or(ImageMode::Avatar, |m| m.image_mode);
+            (k, c.members.get(&f.user_id).and_then(|m| m.slot(k)))
+        };
+        let old_kind = tracked_kind(&f.user_id).unwrap_or(cfg_kind);
+        let switched = old_kind != cfg_kind;
+        // 切り替え前の種類の分を、動かす前に控える
+        if switched && persist::is_valid(&cur) {
+            lock(&plugin().config).members.entry(f.user_id.clone()).or_default().set_slot(old_kind, cur);
+        }
+        set_tracked_kind(&f.user_id, cfg_kind);
+        let n = if switched { layout::switch_kind_transform(saved_new.as_ref(), old, size, &cur) } else { layout::rescale_on_source_change(old, size, &cur) };
+        let Some(mut want) = n else { continue };
+        if let Some(px) = avatar_px(plugin(), &f.user_id) {
+            // アイコンの大きさ（大・中・小）の指定を優先する。左端と下端は切り替え先の見た目のまま
+            let shown = Transform { sx: want.sx, sy: want.sy, ..want };
+            want = layout::with_icon_px(&shown, size, px);
+        }
+        write_transform(f.item, f.group, &want);
+        moved.push((f.item, want));
+        log_info(&format!("「{}」の絵の大きさが変わったので、見た目の大きさを保つよう直しました", f.user_id));
+    }
 }
